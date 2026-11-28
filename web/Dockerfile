@@ -18,3 +18,4 @@ RUN cargo build --release --lib --target wasm32-unknown-unknown \
 FROM nginx:alpine
 COPY web/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /src/dist /usr/share/nginx/html
+COPY web/assetlinks.json /usr/share/nginx/html/.well-known/assetlinks.json

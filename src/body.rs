@@ -30,6 +30,12 @@ impl Wear {
         match crate::net::clothes(self.slots[slot]) {
             Some(c) if rig_of(c) == rig && slot_of(c) == slot => Some(c),
             _ if SLOTS[slot].2 => items(rig, slot).find(|c| c.price == 0),
+            // a face without the back of its skull keeps the hair it came with
+            _ if slot == 0 => {
+                let face = self.piece(1)?.piece;
+                let set = OPEN_HEADS.contains(&face).then(|| face.strip_suffix("_Head"))??;
+                items(rig, 0).find(|c| c.piece.strip_suffix("_Hair") == Some(set))
+            }
             _ => None,
         }
     }
@@ -70,6 +76,10 @@ pub fn slot_of(c: &Item) -> usize {
 pub fn items(rig: usize, slot: usize) -> impl Iterator<Item = &'static Item> {
     crate::net::CLOTHES.iter().filter(move |c| rig_of(c) == rig && slot_of(c) == slot)
 }
+
+/// Faces whose top and back of the skull are part of their set's hair (see `tests::measure_heads`): worn
+/// without hair they'd be a face and no head, so `Wear::piece` gives them that hair.
+pub const OPEN_HEADS: [&str; 4] = ["m/Punk_Head", "f/Adventurer_Head", "f/Punk_Head", "f/Soldier_Head"];
 
 /// name; the rig (0 male, 1 female)
 pub const BODIES: [(&str, usize); 2] = [("Man", 0), ("Woman", 1)];
@@ -121,6 +131,22 @@ pub const CRANIUM_R: f32 = 0.115;
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn open_heads_keep_their_hair() {
+        for face in OPEN_HEADS {
+            let c = crate::net::CLOTHES.iter().find(|c| c.piece == face).expect(face);
+            let body = BODIES.iter().position(|b| b.1 == rig_of(c)).unwrap() as u8;
+            let mut w = Wear::starter(body);
+            w.slots[0] = 0;
+            w.slots[1] = c.id;
+            assert_eq!(w.piece(0).map(|h| h.piece), Some(face.replace("_Head", "_Hair").as_str()));
+            w.slots[1] = Wear::starter(body).slots[1];
+            assert!(w.piece(0).is_none());
+        }
+    }
+
     #[test]
     fn measure_heads() {
         let m = crate::model::tests::load();

@@ -577,7 +577,8 @@ pub(super) fn locker(app: &mut FlunkiApp, ui: &mut Ui, w: f32) -> bool {
         super::label_caps(ui, name);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            let worn = mine.piece(slot).map(|c| c.id);
+            // what the slot says: a face's own hair (`Wear::piece`) doesn't count as picked
+            let worn = mine.piece(slot).map(|c| c.id).filter(|&id| *always || mine.slots[slot] == id);
             if !always {
                 let (r, resp) = ui.allocate_exact_size(vec2(tile, tile), Sense::click());
                 let p = ui.painter();
@@ -619,6 +620,48 @@ pub(super) fn locker(app: &mut FlunkiApp, ui: &mut Ui, w: f32) -> bool {
             }
         });
     }
+    // the hats you've bought
+    let hat_before = app.save.profile.hat;
+    super::label_caps(ui, "Hat");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(tile, tile), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(r, 10.0, Color32::from_white_alpha(18));
+        p.text(r.center(), Align2::CENTER_CENTER, "None", bold(13.0), Color32::WHITE);
+        if app.save.profile.hat == 0 {
+            p.rect_stroke(r, 10.0, Stroke::new(2.5, super::GOLD), StrokeKind::Inside);
+        }
+        if resp.clicked() {
+            audio::ui(Cue::Tick);
+            app.save.profile.hat = 0;
+        }
+        for h in hats().filter(|h| app.save.owned.contains(&h.id)) {
+            let (r, resp) = ui.allocate_exact_size(vec2(tile, tile), Sense::click());
+            let (_, light, dark) = RARITY[h.rarity as usize % 5];
+            let p = ui.painter();
+            p.rect_filled(r, 10.0, dark);
+            p.rect_filled(Rect::from_min_size(r.min, vec2(tile, tile * 0.5)), CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, light.gamma_multiply(0.55));
+            picture(ui, &tex, &h, r.shrink(3.0));
+            if app.save.profile.hat == h.id {
+                ui.painter().rect_stroke(r, 10.0, Stroke::new(2.5, super::GOLD), StrokeKind::Inside);
+            }
+            if resp.clicked() {
+                audio::ui(Cue::Tick);
+                app.save.profile.hat = h.id;
+            }
+            resp.on_hover_text(h.name);
+        }
+        let (r, resp) = ui.allocate_exact_size(vec2(tile, tile), Sense::click());
+        let p = ui.painter();
+        p.rect_stroke(r, 10.0, Stroke::new(1.5, Color32::from_white_alpha(70)), StrokeKind::Inside);
+        p.text(r.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, SHOP, FontId::proportional(20.0), Color32::WHITE);
+        p.text(r.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, "MORE", bold(11.0), Color32::WHITE);
+        if resp.clicked() {
+            audio::ui(Cue::Tap);
+            to_shop = Some(TABS.len() - 1);
+        }
+    });
     let _ = w;
     if let Some(tab) = to_shop {
         app.open_shop();
@@ -629,5 +672,5 @@ pub(super) fn locker(app: &mut FlunkiApp, ui: &mut Ui, w: f32) -> bool {
         app.save.profile.wear = mine.to_bytes();
         return true;
     }
-    false
+    app.save.profile.hat != hat_before
 }

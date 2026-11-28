@@ -39,7 +39,6 @@ pub(crate) enum Sheet {
     Progress,
     Train,
     Settings,
-    Rules,
     Friends,
     /// log in or sign up (the web version)
     Account,
@@ -186,6 +185,8 @@ pub struct FlunkiApp {
     /// the bet the host picks for an online match (coins each), and the leaderboard on show
     pub(crate) stake: u32,
     pub(crate) board: u8,
+    /// someone tapped on the leaderboard: their numbers, and a friend request from there
+    pub(crate) board_pick: Option<net::BoardRow>,
     pub(crate) name_edit: String,
     pub(crate) screen_rect: Rect,
     /// safe area (top, right, bottom, left) kept clear of the notch and the home bar
@@ -227,6 +228,8 @@ pub struct FlunkiApp {
     open_t: f64,
     /// the bug report being written
     pub(crate) bug_text: String,
+    /// a room from an invite link, joined once we may play online
+    pending_join: Option<String>,
 }
 
 impl FlunkiApp {
@@ -318,6 +321,7 @@ impl FlunkiApp {
             code_in: String::new(),
             stake: 0,
             board: net::BOARD_RATING,
+            board_pick: None,
             screen_rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0)),
             safe: [0.0; 4],
             safe_t: -1.0,
@@ -345,7 +349,13 @@ impl FlunkiApp {
             open_t: 0.0,
             bug_text: String::new(),
             last_sheet: Sheet::None,
+            pending_join: None,
         };
+        #[cfg(target_arch = "wasm32")]
+        if let Some(code) = web_join_link() {
+            log_str(&format!("opened from an invite link: {code}"));
+            app.join_invited(&code);
+        }
         app.apply_volume();
         app
     }
@@ -1526,6 +1536,15 @@ impl FlunkiApp {
     }
     /// Off to an invite's room, from wherever we are (a match too: a tapped notification).
     fn join_invited(&mut self, room: &str) {
+        if !self.save.online() {
+            // log in first (the online screen asks), then it's joined
+            self.pending_join = Some(room.to_string());
+            self.sheet = Sheet::None;
+            self.screen = Screen::Play;
+            self.step = PlayStep::Online;
+            return;
+        }
+        self.pending_join = None;
         self.leave_online();
         self.game.to_menu();
         self.game.bounds = None;
@@ -1551,8 +1570,37 @@ impl FlunkiApp {
             let _ = w.location().reload();
         }
     }
+    /// An invite link for the room we're in: the share sheet on a phone, the browser's own where it has
+    /// one, otherwise on the clipboard.
+    pub(crate) fn share_room(&mut self, ctx: &egui::Context) {
+        let Some(code) = self.net.as_ref().filter(|n| n.in_room).map(|n| n.code.clone()) else { return };
+        let link = format!("{}{code}", net::JOIN_URL);
+        let text = format!("Play FlunkieBal with me! Room {code}: {link}");
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+            crate::android::share(&text);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !web_share(&text, &link) {
+            crate::ui::copy_text(ctx, &link);
+            self.lock_note = Some((format!("{} Link copied", crate::icons::CHECK), 1.6));
+        }
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        {
+            let _ = text;
+            crate::ui::copy_text(ctx, &link);
+            self.lock_note = Some((format!("{} Link copied", crate::icons::CHECK), 1.6));
+        }
+    }
     /// Notifications: who the phone checks for in the background, what came in, and what was tapped.
     fn notes_poll(&mut self) {
+        // an invite link that came while logged out: now that we may, off to that room
+        if self.save.online() && self.social.ready {
+            if let Some(code) = self.pending_join.take() {
+                self.join_invited(&code);
+            }
+        }
         let notes = std::mem::take(&mut self.social.notes);
         let on = self.save.settings.notify && self.save.online();
         #[cfg(target_os = "android")]
@@ -1574,7 +1622,7 @@ impl FlunkiApp {
                 self.open_t = self.time;
                 let open = crate::android::take_open();
                 if let Some(o) = &open {
-                    log_str(&format!("opened from a notification: {o}"));
+                    log_str(&format!("opened from a notification or link: {o}"));
                 }
                 match open {
                     Some(o) if o.starts_with("room:") => {
@@ -1903,12 +1951,47 @@ impl FlunkiApp {
 }
 
 impl eframe::App for FlunkiApp {
+    /// Typing on a phone, keys the keyboard sends as key presses (backspace, enter on some keyboards) come
+    /// through the game's input queue rather than to the field they're for: hand them over.
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !crate::ui::typing() {
+            return;
+        }
+        raw.events.retain(|e| match e {
+            egui::Event::Text(t) | egui::Event::Paste(t) => {
+                crate::android::text_insert(t);
+                false
+            }
+            egui::Event::Key { key, pressed, .. } => {
+                // Android's key codes
+                let code = match key {
+                    egui::Key::Backspace => 67,
+                    egui::Key::Enter => 66,
+                    egui::Key::Delete => 112,
+                    egui::Key::ArrowLeft => 21,
+                    egui::Key::ArrowRight => 22,
+                    _ => return true,
+                };
+                if *pressed {
+                    crate::android::text_key(code);
+                }
+                false
+            }
+            _ => true,
+        });
+    }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let t_start = now_ms();
         // how long the first frames take: nothing reads the phone's input queue meanwhile
         if self.frames < 4 {
             self.frames += 1;
             log_str(&format!("startup: frame {} begins at {:.0} ms", self.frames, now_ms() - self.t0));
+            // the first three are on screen, fonts and all
+            #[cfg(target_os = "android")]
+            if self.frames == 4 {
+                crate::android::splash_done();
+            }
         }
         let ctx = ui.ctx().clone();
         if self.no_anim {
@@ -2381,7 +2464,6 @@ impl FlunkiApp {
                         "progress" => Sheet::Progress,
                         "train" => Sheet::Train,
                         "settings" => Sheet::Settings,
-                        "rules" => Sheet::Rules,
                         "friends" => Sheet::Friends,
                         "account" => Sheet::Account,
                         "bug" => Sheet::Bug,
@@ -2431,6 +2513,10 @@ impl FlunkiApp {
                     self.social.log_in(u, p, &name, cmd == "signup");
                 }
                 "logout" => self.log_out(),
+                "bug" => {
+                    self.bug_text = arg.to_string();
+                    self.send_bug();
+                }
                 // test hook: no fading in, for screenshots from a headless browser (few frames)
                 "noanim" => self.no_anim = true,
                 "netdrop" => {
@@ -2598,6 +2684,51 @@ pub(crate) fn log_str(s: &str) {
 pub(crate) fn log_str(s: &str) {
     keep_line(s);
     println!("{s}");
+}
+/// The room in the address the page was opened at (`?join=CODE`, where nginx sends `/join/CODE`), taken
+/// out of the address so a reload doesn't join it again. Through `Reflect`, like every browser API here.
+#[cfg(target_arch = "wasm32")]
+fn web_join_link() -> Option<String> {
+    use js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    let w: JsValue = web_sys::window()?.into();
+    let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().filter(|v| !v.is_undefined() && !v.is_null());
+    let search = get(&w, "location").and_then(|l| get(&l, "search")).and_then(|s| s.as_string())?;
+    let q = search.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("join="))?;
+    let code = net::join_code(q)?;
+    if let Some(h) = get(&w, "history") {
+        if let Some(f) = get(&h, "replaceState").and_then(|f| f.dyn_into::<Function>().ok()) {
+            let _ = f.call3(&h, &JsValue::NULL, &"".into(), &"/".into());
+        }
+    }
+    Some(code)
+}
+/// `navigator.share` (phones, Safari): false where there's none.
+#[cfg(target_arch = "wasm32")]
+fn web_share(text: &str, link: &str) -> bool {
+    use js_sys::{Function, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    let Some(w) = web_sys::window() else { return false };
+    let w: JsValue = w.into();
+    let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().filter(|v| !v.is_undefined() && !v.is_null());
+    let Some(nav) = get(&w, "navigator") else { return false };
+    let Some(f) = get(&nav, "share").and_then(|f| f.dyn_into::<Function>().ok()) else { return false };
+    let data = js_sys::Object::new();
+    let _ = Reflect::set(&data, &"title".into(), &"FlunkieBal".into());
+    let _ = Reflect::set(&data, &"text".into(), &text.into());
+    let _ = Reflect::set(&data, &"url".into(), &link.into());
+    match f.call1(&nav, &data) {
+        Ok(p) => {
+            // closing the sheet rejects the promise: nobody needs to hear of it
+            if let Ok(p) = p.dyn_into::<js_sys::Promise>() {
+                let ignore = wasm_bindgen::closure::Closure::<dyn FnMut(JsValue)>::new(|_: JsValue| {});
+                let _ = p.catch(&ignore);
+                ignore.forget();
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 /// A browser notification, while the tab isn't being looked at. Notification may not exist at all
 /// (an iPhone outside a home-screen app): everything goes through `Reflect`.

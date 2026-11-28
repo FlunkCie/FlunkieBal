@@ -3,7 +3,6 @@ pub const ARROW_LEFT: &str = "\u{e058}";
 pub const ARROW_RIGHT: &str = "\u{e06c}";
 pub const BACK: &str = "\u{e138}";
 pub const BEER: &str = "\u{eb62}";
-pub const BOOK: &str = "\u{e0e6}";
 pub const BOW: &str = "\u{e72e}";
 pub const BUZZBALL: &str = "\u{e31c}";
 pub const BUG: &str = "\u{e5f4}";
@@ -39,7 +38,8 @@ pub const MUTE: &str = "\u{e45a}";
 pub const SOUND: &str = "\u{e44a}";
 pub const STATS: &str = "\u{e150}";
 pub const SHOP: &str = "\u{e470}";
+pub const SHARE: &str = "\u{e408}";
 pub const TRAINING: &str = "\u{e0b6}";
 pub const WAVE: &str = "\u{e580}";
 /// Every icon, for drawing them all once up front (see `ui::warm_fonts`).
-pub const ALL: &[&str] = &[ARROW_LEFT, ARROW_RIGHT, BACK, BEER, BOOK, BOW, BUZZBALL, BUG, DOWNLOAD, CHAT, CHECK, CIGARETTE, CLAP, COIN, COINS, COPY, CROWN, FIRE, SIGN_IN, SIGN_OUT, STAR, TARGET, TROPHY, TSHIRT, USER, DANCE, EMOTE, FACEPALM, FLEX, FRIENDS, GEAR, HOUSE, LAUGH, LOCK, LOCK_OPEN, MEDAL, MUTE, SOUND, STATS, SHOP, TRAINING, WAVE];
+pub const ALL: &[&str] = &[ARROW_LEFT, ARROW_RIGHT, BACK, BEER, BOW, BUZZBALL, BUG, DOWNLOAD, CHAT, CHECK, CIGARETTE, CLAP, COIN, COINS, COPY, CROWN, FIRE, SIGN_IN, SIGN_OUT, STAR, TARGET, TROPHY, TSHIRT, USER, DANCE, EMOTE, FACEPALM, FLEX, FRIENDS, GEAR, HOUSE, LAUGH, LOCK, LOCK_OPEN, MEDAL, MUTE, SOUND, STATS, SHOP, SHARE, TRAINING, WAVE];

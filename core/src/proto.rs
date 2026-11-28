@@ -10,9 +10,18 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL: u32 = 12;
 /// This build of the game. Bumped with every release (the APK's versionCode is read from here, see
 /// `android/app/build.gradle`); the server says which is the latest (`Latest`), so an old app can tell.
-pub const APP_BUILD: u32 = 15;
+pub const APP_BUILD: u32 = 18;
 /// Where the newest APK is.
 pub const APK_URL: &str = "https://flunkcie.nl/downloads/flunkiebal.apk";
+/// An invite link is this and the room's code: the web game joins it, and on Android it opens the app
+/// (an App Link: `web/assetlinks.json`, the manifest's intent filter).
+pub const JOIN_URL: &str = "https://game.flunkcie.nl/join/";
+/// The room code in an invite link (`JOIN_URL`, or the page's `?join=`), if it is one.
+pub fn join_code(link: &str) -> Option<String> {
+    let s = link.trim().trim_end_matches('/');
+    let code = s.split_once("/join/").or_else(|| s.split_once("join=")).map_or(s, |x| x.1);
+    (!code.is_empty() && code.len() <= 12 && code.chars().all(|c| c.is_ascii_alphanumeric())).then(|| code.to_ascii_uppercase())
+}
 pub const SNAP_HZ: f32 = 20.0;
 pub const MAX_PEOPLE: usize = 6;
 pub const ARENAS: [&str; 6] = ["vondel", "evening", "roof", "cafe", "club", "krakau"];
@@ -1256,6 +1265,15 @@ impl Game {
 mod tests {
     use super::*;
     use crate::game::{Foul, ThrowSpec};
+
+    #[test]
+    fn invite_links() {
+        assert_eq!(join_code(&format!("{JOIN_URL}AB12")).as_deref(), Some("AB12"));
+        assert_eq!(join_code("https://game.flunkcie.nl/join/ab12/").as_deref(), Some("AB12"));
+        assert_eq!(join_code("ab12").as_deref(), Some("AB12"));
+        assert_eq!(join_code("https://game.flunkcie.nl/join/"), None);
+        assert_eq!(join_code("AB12<script>"), None);
+    }
 
     fn two() -> Vec<Member> {
         vec![Member { id: 1, name: "A".into(), team: 0, look: [0; 7], wear: [0; 8], away: false }, Member { id: 2, name: "B".into(), team: 1, look: [0; 7], wear: [0; 8], away: false }]

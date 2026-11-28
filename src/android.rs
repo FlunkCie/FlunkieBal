@@ -1,11 +1,11 @@
 //! What only Android can do, by asking `MainActivity` over JNI: speech, vibration, the notch, the
-//! text prompt, the clipboard, leaving the app. Plus where the app's files live.
+//! keyboard, the clipboard, sharing, leaving the app. Plus where the app's files live.
 
 use android_activity::AndroidApp;
 use jni::objects::{JObject, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 struct Ctx {
     vm: JavaVM,
@@ -13,8 +13,6 @@ struct Ctx {
     dir: Option<PathBuf>,
 }
 static CTX: OnceLock<Ctx> = OnceLock::new();
-/// The text field waiting for the prompt's answer.
-static ASKED: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn init(app: &AndroidApp) {
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut _) }.expect("java vm");
@@ -69,6 +67,14 @@ pub fn copy_text(t: &str) {
         Ok(())
     });
 }
+/// The phone's share sheet, with this text in it.
+pub fn share(t: &str) {
+    with(|env, a| {
+        let t = JObject::from(env.new_string(t)?);
+        env.call_method(a, "shareText", "(Ljava/lang/String;)V", &[JValue::Object(&t)])?;
+        Ok(())
+    });
+}
 pub fn vibrate(ms: u32) {
     with(|env, a| {
         env.call_method(a, "vibrate", "(I)V", &[JValue::Int(ms as i32)])?;
@@ -98,6 +104,13 @@ pub fn insets() -> [f32; 4] {
         }
     })
 }
+/// The game has drawn its first frames: `MainActivity`'s splash goes.
+pub fn splash_done() {
+    with(|env, a| {
+        env.call_method(a, "splashDone", "()V", &[])?;
+        Ok(())
+    });
+}
 /// Back on the main menu: go to the launcher, as back does in every app.
 pub fn leave() {
     with(|env, a| {
@@ -106,31 +119,54 @@ pub fn leave() {
     });
 }
 
-/// Open the phone's text prompt for this field.
-pub fn ask_text(field: &str, current: &str) {
-    if let Ok(mut q) = ASKED.lock() {
-        *q = Some(field.to_string());
-    }
+/// Start typing into this field with the phone's keyboard (the game draws the field: `ui::typing_bar`).
+pub fn text_start(field: &str, current: &str) {
     with(|env, a| {
         let (f, c) = (JObject::from(env.new_string(field)?), JObject::from(env.new_string(current)?));
-        env.call_method(a, "askText", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&f), JValue::Object(&c)])?;
+        env.call_method(a, "startText", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&f), JValue::Object(&c)])?;
         Ok(())
     });
 }
-/// What was typed in the prompt, if this field asked and the answer has come in.
-pub fn text_answer(field: &str) -> Option<String> {
-    let mut q = ASKED.lock().ok()?;
-    if q.as_deref() != Some(field) {
-        return None;
-    }
-    let got = with(|env, a| {
-        let o = env.call_method(a, "pollText", "()Ljava/lang/String;", &[])?.l()?;
+/// Done with the field: the keyboard goes away.
+pub fn text_end() {
+    with(|env, a| {
+        env.call_method(a, "endText", "()V", &[])?;
+        Ok(())
+    });
+}
+/// The field being typed in: (field, text, caret in chars, end: 0 typing, 1 finished, 2 finished with enter).
+/// A finished field is reported once.
+pub fn text_state() -> Option<(String, String, usize, u8)> {
+    let s = with(|env, a| {
+        let o = env.call_method(a, "textState", "()Ljava/lang/String;", &[])?.l()?;
         text(env, o)
     })
     .flatten()?;
-    *q = None;
-    // "=text" for OK, "!" for cancel
-    got.strip_prefix('=').map(str::to_string)
+    let mut it = s.splitn(4, '\u{1f}');
+    let field = it.next()?.to_string();
+    // the caret comes in UTF-16 units: as chars it's close enough for drawing it
+    let sel = it.next()?.parse().unwrap_or(usize::MAX);
+    let end = it.next()?.parse().unwrap_or(1);
+    Some((field, it.next().unwrap_or("").to_string(), sel, end))
+}
+/// The keyboard's height in pixels, None where Android doesn't tell (before Android 11).
+pub fn ime_height() -> Option<f32> {
+    let h = with(|env, a| Ok(env.call_method(a, "imeHeight", "()I", &[])?.i()?)).unwrap_or(0);
+    (h >= 0).then_some(h as f32)
+}
+/// A key the keyboard sent as a key press, which ended up in the game's input queue: back to the field.
+pub fn text_key(code: i32) {
+    with(|env, a| {
+        env.call_method(a, "textKey", "(I)V", &[JValue::Int(code)])?;
+        Ok(())
+    });
+}
+pub fn text_insert(t: &str) {
+    with(|env, a| {
+        let t = JObject::from(env.new_string(t)?);
+        env.call_method(a, "textInsert", "(Ljava/lang/String;)V", &[JValue::Object(&t)])?;
+        Ok(())
+    });
 }
 
 /// Vulkan if this phone has a working driver for it, GLES otherwise. A driver can take its time

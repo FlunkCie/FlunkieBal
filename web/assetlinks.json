@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "nl.flunkcie.flunkiebal",
+    "sha256_cert_fingerprints": ["E4:B7:99:02:BD:E4:26:ED:D7:83:BA:80:7A:2C:98:4C:BB:4F:9A:73:FF:13:B8:26:88:B0:58:87:DC:B8:69:13"]
+  }
+}]

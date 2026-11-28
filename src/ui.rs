@@ -448,11 +448,59 @@ fn anc(al: Align2, off: egui::Vec2) -> Pos2 {
 fn full_rect() -> Rect {
     UR.with(|u| u.get().1)
 }
-/// `name` keeps the field's identity, which the phone's text prompt comes back to.
+/// A field being typed in with the phone's keyboard (Android): what it has, and where its bar came from.
+#[cfg(target_os = "android")]
+struct Typing {
+    field: String,
+    text: String,
+    /// the caret, in chars
+    sel: usize,
+    /// 0 typing, 1 finished, 2 finished with the keyboard's enter
+    end: u8,
+    /// what the egui field has been given
+    given: String,
+    /// the field on screen, where the bar flies up from, and when
+    from: Rect,
+    t0: f64,
+    password: bool,
+}
+#[cfg(target_os = "android")]
+thread_local! {
+    static TYPING: std::cell::RefCell<Option<Typing>> = const { std::cell::RefCell::new(None) };
+}
+thread_local! {
+    /// a field finished with the keyboard's enter this frame (Android), for `submitted`
+    static ENTERED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+/// Typing with the phone's keyboard: keys it sends as key presses go back to the field (see `MainActivity.textKey`).
+#[cfg(target_os = "android")]
+pub(crate) fn typing() -> bool {
+    TYPING.with(|t| t.borrow().as_ref().is_some_and(|t| t.end == 0))
+}
+/// The field was finished with enter: a computer's enter key, or the phone keyboard's send/done.
+fn submitted(ui: &Ui, r: &egui::Response, name: &str) -> bool {
+    (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || ENTERED.with(|e| e.borrow().as_deref() == Some(name))
+}
+
+/// `name` keeps the field's identity, which the phone's keyboard (`Typing`) comes back to.
 fn text_field(ui: &mut Ui, name: &str, te: egui::TextEdit) -> egui::Response {
     let id = egui::Id::new(("textfield", name));
+    // what the phone's keyboard typed, to give the field; and whether it's finished
     #[cfg(target_os = "android")]
-    let typed = crate::android::text_answer(name);
+    let (typed, done) = TYPING.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(ty) = t.as_mut().filter(|t| t.field == name) else { return (None, false) };
+        let fresh = (ty.text != ty.given).then(|| ty.text.clone());
+        ty.given = ty.text.clone();
+        let end = ty.end;
+        if end != 0 {
+            if end == 2 {
+                ENTERED.with(|e| *e.borrow_mut() = Some(name.to_string()));
+            }
+            *t = None;
+        }
+        (fresh, end != 0)
+    });
     #[cfg(target_os = "android")]
     if let Some(t) = typed.as_ref() {
         // as if selected all and typed it, so limits and `changed()` work as ever
@@ -472,11 +520,21 @@ fn text_field(ui: &mut Ui, name: &str, te: egui::TextEdit) -> egui::Response {
     TEXT_RECTS.with(|t| t.borrow_mut().push(r.rect));
     #[cfg(target_os = "android")]
     {
-        // a phone's keyboard belongs to the system: ask in its own text prompt
-        if typed.is_some() {
+        // a phone's keyboard belongs to the system: it types into MainActivity's field, and the game shows
+        // that above the keyboard (`typing_bar`)
+        if typed.is_some() || done {
             r.surrender_focus();
-        } else if r.clicked() {
-            crate::android::ask_text(name, out.galley.text());
+            // focused for a moment it asks for the keyboard (egui-winit's `set_ime_allowed`), which on Android
+            // takes it from MainActivity's field and then hides it: not this time
+            ui.ctx().output_mut(|o| o.ime = None);
+        } else if r.clicked() && !typing() {
+            let password = name.contains("pass");
+            // a password field shows dots: it starts again empty
+            let current = if password { String::new() } else { out.galley.text().to_string() };
+            crate::android::text_start(name, &current);
+            let t0 = ui.input(|i| i.time);
+            let sel = current.chars().count();
+            TYPING.with(|t| *t.borrow_mut() = Some(Typing { field: name.into(), text: current.clone(), sel, end: 0, given: current, from: r.rect, t0, password }));
             r.surrender_focus();
         }
     }
@@ -485,9 +543,116 @@ fn text_field(ui: &mut Ui, name: &str, te: egui::TextEdit) -> egui::Response {
     r
 }
 
+/// What a field is called, over the bar while typing in it.
+#[cfg(target_os = "android")]
+fn field_title(name: &str) -> &'static str {
+    match name {
+        "code" => "Match code",
+        "friendcode" => "Friend code",
+        "loginuser" => "Username",
+        "loginpass" => "Password",
+        "bug" => "What went wrong?",
+        "chat" => "Message",
+        _ => "Your name",
+    }
+}
+
+/// Typing on a phone: the field flies up to just above the keyboard and shows what's typed there, with
+/// a DONE button. A tap anywhere else is done too.
+#[cfg(target_os = "android")]
+fn typing_bar(ctx: &egui::Context, sr: Rect) {
+    // what the keyboard has typed so far
+    let st = crate::android::text_state();
+    let full = full_rect();
+    let now = ctx.input(|i| i.time);
+    let Some((from, t0, text, sel, password, title, multi)) = TYPING.with(|t| {
+        let mut t = t.borrow_mut();
+        let ty = t.as_mut()?;
+        match st {
+            Some((f, text, sel, end)) if f == ty.field => {
+                ty.text = text;
+                ty.sel = sel;
+                ty.end = end;
+            }
+            // the keyboard's field is gone (or another one): finished, keeping what's there
+            _ if now - ty.t0 > 0.5 => ty.end = ty.end.max(1),
+            _ => {}
+        }
+        (ty.end == 0).then(|| (ty.from, ty.t0, ty.text.clone(), ty.sel, ty.password, field_title(&ty.field), ty.field == "bug"))
+    }) else {
+        return;
+    };
+    ctx.request_repaint();
+    // the keyboard's top, eased (Android 11 and up says how tall it is; before that, a guess)
+    let ime = crate::android::ime_height().map_or(full.height() * 0.42, |h| h / ctx.pixels_per_point());
+    let ime = ctx.animate_value_with_time(egui::Id::new("typing_ime"), ime, 0.15);
+    let k = ((now - t0) / 0.22).clamp(0.0, 1.0) as f32;
+    let k = 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k);
+    let shown: String = if password { "\u{2022}".repeat(text.chars().count()) } else { text };
+    let font = FontId::proportional(18.0);
+    let w = sr.width() - 24.0;
+    let tw = w - 24.0 - 80.0;
+    let gal = ctx.fonts_mut(|f| if multi { f.layout(shown.clone(), font.clone(), Color32::WHITE, tw) } else { f.layout_no_wrap(shown.clone(), font.clone(), Color32::WHITE) });
+    let line = 24.0;
+    let text_h = if multi { gal.size().y.clamp(line, line * 5.0) } else { line };
+    let h = text_h + 42.0;
+    let bottom = (full.bottom() - ime - 10.0).max(sr.top() + h + 10.0);
+    let to = Rect::from_min_size(pos2(sr.left() + 12.0, bottom - h), vec2(w, h));
+    let r = Rect::from_min_max(from.min.lerp(to.min, k), from.max.lerp(to.max, k));
+    let mut done = false;
+    // everything else dims and takes no taps (over the sheets, which are Foreground): one is done
+    egui::Area::new(egui::Id::new("typing_back")).order(egui::Order::Tooltip).fixed_pos(full.min).show(ctx, |ui| {
+        let (_, resp) = ui.allocate_exact_size(full.size(), Sense::click());
+        ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha((140.0 * k) as u8));
+        if resp.clicked() && k >= 1.0 {
+            done = true;
+        }
+    });
+    egui::Area::new(egui::Id::new("typing_bar")).order(egui::Order::Debug).fixed_pos(r.min).show(ctx, |ui| {
+        let _ = ui.allocate_exact_size(r.size(), Sense::click());
+        let p = ui.painter().clone();
+        p.rect_filled(r, 14.0, Color32::from_rgb(0x1c, 0x2a, 0x22));
+        p.rect_stroke(r, 14.0, Stroke::new(2.0, GOLD.gamma_multiply(k)), StrokeKind::Inside);
+        if k < 0.6 {
+            return;
+        }
+        let a = ((k - 0.6) / 0.4).min(1.0);
+        p.text(r.left_top() + vec2(12.0, 8.0), Align2::LEFT_TOP, title.to_uppercase(), bold(13.0), fade(MUTED, a));
+        let tr = Rect::from_min_size(r.left_top() + vec2(12.0, 30.0), vec2(tw, text_h));
+        let pc = p.with_clip_rect(tr);
+        // the end of a long line, the last lines of a long text: where the caret is
+        let caret = gal.pos_from_cursor(egui::text::CCursor::new(sel.min(shown.chars().count())));
+        let dx = if multi { 0.0 } else { (caret.max.x - tw + 4.0).max(0.0) };
+        let dy = if multi { (caret.max.y - text_h).max(0.0) } else { 0.0 };
+        let o = tr.min - vec2(dx, dy);
+        if shown.is_empty() {
+            pc.text(tr.left_top(), Align2::LEFT_TOP, "Type here…", font.clone(), fade(MUTED, a));
+        }
+        pc.galley(o, gal.clone(), Color32::WHITE);
+        if (now * 2.0).fract() < 0.6 {
+            let c = caret.translate(o.to_vec2());
+            pc.line_segment([pos2(c.left() + 1.0, c.top() + 2.0), pos2(c.left() + 1.0, c.bottom() - 2.0)], Stroke::new(2.0, fade(GOLD, a)));
+        }
+        let b = Rect::from_min_size(pos2(r.right() - 82.0, r.center().y - 19.0), vec2(72.0, 38.0));
+        let bresp = ui.interact(b, egui::Id::new("typing_done"), Sense::click());
+        p.rect_filled(b, 10.0, fade(GOLD, a));
+        p.text(b.center(), Align2::CENTER_CENTER, "DONE", bold(14.0), fade(INK, a));
+        if bresp.clicked() {
+            done = true;
+        }
+    });
+    if done {
+        audio::ui(Cue::Tick);
+        crate::android::text_end();
+    }
+}
+
 pub fn draw(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Rect, full: Rect) {
     UR.with(|u| u.set((sr, full)));
     TEXT_RECTS.with(|t| t.borrow_mut().clear());
+    ENTERED.with(|e| *e.borrow_mut() = None);
+    #[cfg(target_os = "android")]
+    typing_bar(ctx, sr);
     invite_prompt(app, ctx);
     match app.screen {
         Screen::Home => {
@@ -517,7 +682,6 @@ pub fn draw(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Rec
             Sheet::Progress => progress_sheet(app, ctx, sr),
             Sheet::Train => train_sheet(app, ctx, sr),
             Sheet::Settings => settings_sheet(app, ctx, sr),
-            Sheet::Rules => rules_sheet(app, ctx, sr),
             Sheet::Friends => friends_sheet(app, ctx, sr),
             Sheet::Account => account_sheet(app, ctx, sr),
             Sheet::Bug => bug_sheet(app, ctx, sr),
@@ -597,27 +761,20 @@ fn main_menu(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Re
                 app.screen = Screen::Play;
                 app.step = PlayStep::Choose;
             }
-            if row_btn(ui, HOUSE, "CLUBHOUSE", &format!("{name} · training · stats · account"), iw).clicked() {
+            if row_btn(ui, HOUSE, "CLUBHOUSE", &format!("{name} · training · shop · leaderboard"), iw).clicked() {
                 app.audio.unlock();
                 app.view = View::Club;
             }
-            let sub = friends_line(app);
-            if row_btn(ui, FRIENDS, "FRIENDS", &sub, iw).clicked() {
-                app.sheet = Sheet::Friends;
-            }
             ui.horizontal(|ui| {
                 let hw = (iw - 10.0) / 2.0;
-                if row_btn(ui, MEDAL, "LEADERBOARD", "", hw).clicked() {
-                    open_board(app);
-                }
-                if row_btn(ui, SHOP, "SHOP", "", hw).clicked() {
-                    app.open_shop();
-                }
-            });
-            ui.horizontal(|ui| {
-                let hw = (iw - 10.0) / 2.0;
-                if row_btn(ui, BOOK, "RULEBOOK", "", hw).clicked() {
-                    app.sheet = Sheet::Rules;
+                let sub = friends_line(app);
+                let r = ui.allocate_ui(vec2(hw, 58.0), |ui| {
+                    // a long line stays inside its button
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    row_btn(ui, FRIENDS, "FRIENDS", &sub, hw)
+                }).inner;
+                if r.clicked() {
+                    app.sheet = Sheet::Friends;
                 }
                 if row_btn(ui, GEAR, "SETTINGS", "", hw).clicked() {
                     app.sheet = Sheet::Settings;
@@ -627,7 +784,8 @@ fn main_menu(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Re
     });
 }
 
-/// The clubhouse is you: your card, training, your numbers, friends and your account.
+/// The clubhouse is you: your card (dress up, or log in), training, progress, your numbers, the shop
+/// and the leaderboard. Friends and settings (with the account) are on the main menu.
 fn clubhouse(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Rect) {
     vgrad(p, Rect::from_min_max(pos2(full_rect().left(), sr.bottom() - sr.height() * 0.45), full_rect().max), 0, 170);
     if brand_pill(ctx, sr, "THE CLUBHOUSE", true) {
@@ -644,7 +802,6 @@ fn clubhouse(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Re
     let wins = mine.iter().filter(|m| m.win == Some(true)).count();
     let lv = save::level_of(app.save.xp).lv;
     let mut go: Option<Sheet> = None;
-    let mut log_out = false;
     egui::Area::new(egui::Id::new("clubdock")).pivot(Align2::CENTER_BOTTOM).fixed_pos(anc(Align2::CENTER_BOTTOM, vec2(0.0, -14.0))).show(ctx, |ui| {
         panel().show(ui, |ui| {
             let iw = bw - 32.0;
@@ -660,49 +817,37 @@ fn clubhouse(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Re
                 None => format!("{CROWN} Everything unlocked"),
             };
             let stats = if n == 0 { "Your player file".to_string() } else { format!("{n} played · {wins} won") };
-            let (acc_icon, acc, acc_sub) = if app.save.logged_in() && !locked {
-                (SIGN_OUT, "LOG OUT", app.save.user.clone())
-            } else if locked {
-                (SIGN_IN, "LOG IN", "Or sign up".to_string())
-            } else {
-                (SIGN_IN, "LOG IN", "To play online".to_string())
-            };
-            let shop = if locked || !app.social.ready { "Hats for coins".to_string() } else { format!("{COIN} {} coins", app.save.coins) };
-            let rows: [[(&str, &str, String, Option<Sheet>); 2]; 4] = [
-                [(SHOP, "SHOP", shop, Some(Sheet::Shop)), (MEDAL, "LEADERBOARD", "MMR · wins · coins".into(), Some(Sheet::Board))],
-                [(TRAINING, "TRAINING", train, Some(Sheet::Train)), (STAR, "PROGRESS", progress, Some(Sheet::Progress))],
-                [(STATS, "STATS", stats, Some(Sheet::Stats)), (FRIENDS, "FRIENDS", friends_line(app), Some(Sheet::Friends))],
-                [(GEAR, "SETTINGS", "Sound, controls, graphics".into(), Some(Sheet::Settings)), (acc_icon, acc, acc_sub, if acc == "LOG OUT" { None } else { Some(Sheet::Account) })],
+            if row_btn(ui, TRAINING, "TRAINING", &train, iw).clicked() {
+                go = Some(Sheet::Train);
+            }
+            let shop = if locked || !app.social.ready { "Hats and clothes".to_string() } else { format!("{COIN} {} coins", app.save.coins) };
+            let rows: [[(&str, &str, String, Sheet); 2]; 2] = [
+                [(STAR, "PROGRESS", progress, Sheet::Progress), (STATS, "STATS", stats, Sheet::Stats)],
+                [(SHOP, "SHOP", shop, Sheet::Shop), (MEDAL, "LEADERBOARD", "MMR · wins · coins".into(), Sheet::Board)],
             ];
             for row in rows {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for (icon, title, sub, to) in row {
-                        let ui_w = hw;
-                        let r = ui.allocate_ui(vec2(ui_w, 58.0), |ui| {
+                        let r = ui.allocate_ui(vec2(hw, 58.0), |ui| {
                             // a long line stays inside its button
                             ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                            row_btn(ui, icon, title, &sub, ui_w)
+                            row_btn(ui, icon, title, &sub, hw)
                         }).inner;
                         if r.clicked() {
-                            match to {
-                                Some(s) => go = Some(s),
-                                None => log_out = true,
-                            }
+                            go = Some(to);
                         }
                     }
                 });
             }
         });
     });
-    if log_out {
-        app.log_out();
-    } else if let Some(s) = go {
-        if s == Sheet::Profile {
-            app.name_edit = app.save.profile.name.clone();
-        }
-        if s == Sheet::Board {
-            open_board(app);
+    if let Some(s) = go {
+        match s {
+            Sheet::Profile => app.name_edit = app.save.profile.name.clone(),
+            Sheet::Shop => return app.open_shop(),
+            Sheet::Board => return open_board(app),
+            _ => {}
         }
         app.sheet = s;
     }
@@ -897,6 +1042,9 @@ fn online_panel(app: &mut FlunkiApp, ui: &mut Ui, iw: f32) {
         }
         if small_btn(ui, &format!("{FRIENDS} Invite friends")).clicked() {
             app.sheet = Sheet::Friends;
+        }
+        if small_btn(ui, &format!("{SHARE} Share link")).clicked() {
+            app.share_room(ui.ctx());
         }
     });
     let (stake, my_coins) = (app.net.as_ref().map_or(0, |n| n.stake), app.save.coins);
@@ -2037,7 +2185,7 @@ fn chat_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect, code: &str) {
         ui.horizontal(|ui| {
             let so = &mut app.social;
             let r = text_field(ui, "chat", egui::TextEdit::singleline(&mut so.say_in).hint_text("Message…").char_limit(crate::net::MAX_CHAT).desired_width(w - 100.0).margin(vec2(12.0, 11.0)).font(FontId::proportional(16.0)));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter = submitted(ui, &r, "chat");
             if (big(ui, "SEND", true, 84.0).clicked() || enter) && !so.say_in.trim().is_empty() {
                 so.err.clear();
                 so.say_open_chat();
@@ -2053,7 +2201,7 @@ fn chat_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect, code: &str) {
     }
 }
 /// Put a code on the clipboard, each platform its own way.
-fn copy_text(ctx: &egui::Context, t: &str) {
+pub(crate) fn copy_text(ctx: &egui::Context, t: &str) {
     #[cfg(target_os = "android")]
     {
         let _ = ctx;
@@ -2113,7 +2261,7 @@ fn login_box(app: &mut FlunkiApp, ui: &mut Ui, w: f32, why: &str) {
     let busy = app.social.busy;
     text_field(ui, "loginuser", egui::TextEdit::singleline(&mut app.login_user).hint_text("Username").char_limit(net::USER_MAX).desired_width(w).margin(vec2(12.0, 10.0)).font(FontId::proportional(18.0)));
     let r = text_field(ui, "loginpass", egui::TextEdit::singleline(&mut app.login_pass).password(true).hint_text("Password").char_limit(net::PASS_MAX).desired_width(w).margin(vec2(12.0, 10.0)).font(FontId::proportional(18.0)));
-    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let enter = submitted(ui, &r, "loginpass");
     if !app.social.auth_err.is_empty() {
         ui.label(RichText::new(app.social.auth_err.clone()).color(BAD).size(14.0));
     }
@@ -2180,13 +2328,91 @@ fn account_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
 /// Show the leaderboard, freshly asked for.
 fn open_board(app: &mut FlunkiApp) {
     app.social.ask_board(app.board);
+    app.board_pick = None;
     app.sheet = Sheet::Board;
 }
 
 /// Hats for coins. The server keeps the coins and what's bought, and says yes or no.
 /// The leaderboards: online matches against people only, each kept by the server.
+/// Someone on the leaderboard: their numbers, and asking them to be friends (or your numbers together, once you are).
+fn board_player(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect, r: &net::BoardRow) {
+    let mut back = false;
+    let mut add = false;
+    let mut together = false;
+    tall_sheet(ctx, sr, "boardplayer", 0.72, |ui, w, h| {
+        ui.horizontal(|ui| {
+            if small_btn(ui, BACK).clicked() {
+                back = true;
+            }
+            ui.label(RichText::new(fit(ui.painter(), &r.name, anton(24.0), w - 70.0)).font(anton(24.0)).color(GOLD));
+        });
+        egui::ScrollArea::vertical().id_salt("boardplayer").max_height(h - 52.0).auto_shrink([false, false]).show(ui, |ui| {
+            let row = |ui: &mut Ui, k: &str, v: String| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).color(MUTED).size(15.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(v).color(Color32::WHITE).font(bold(16.0)));
+                    });
+                });
+            };
+            let board = net::BOARDS.iter().find(|b| b.0 == app.board).map_or("", |b| b.1);
+            label_caps(ui, "Online matches");
+            row(ui, &format!("Place ({board})"), format!("#{}", r.rank));
+            row(ui, "MMR", r.rating.to_string());
+            row(ui, "Won", format!("{} of {}", r.wins, r.played));
+            if r.played > 0 {
+                row(ui, "Win rate", format!("{:.0}%", 100.0 * r.wins as f32 / r.played as f32));
+            }
+            row(ui, "Hits", if r.throws == 0 { "–".to_string() } else { format!("{} of {} ({:.0}%)", r.hits, r.throws, 100.0 * r.hits as f32 / r.throws as f32) });
+            row(ui, "Coins", format!("{COIN} {}", r.coins));
+            ui.add_space(8.0);
+            let so = &app.social;
+            if r.code == so.code {
+                ui.label(RichText::new("That's you!").color(MUTED).size(14.0));
+            } else if so.friends.iter().any(|f| f.code == r.code) {
+                ui.label(RichText::new(format!("{CHECK} You're friends")).color(GOOD).size(14.0));
+                if big(ui, "YOU & THEM", false, w).clicked() {
+                    together = true;
+                }
+            } else if so.sent.iter().any(|f| f.code == r.code) {
+                ui.label(RichText::new(format!("{CHECK} Friend request sent")).color(MUTED).size(14.0));
+            } else {
+                let asked = so.requests.iter().any(|f| f.code == r.code);
+                if asked {
+                    ui.label(RichText::new("They asked to be your friend").color(MUTED).size(14.0));
+                }
+                if big(ui, if asked { "ACCEPT FRIEND REQUEST" } else { "ADD AS FRIEND" }, true, w).clicked() {
+                    add = true;
+                }
+            }
+            if !app.social.err.is_empty() {
+                ui.label(RichText::new(app.social.err.clone()).color(BAD).size(14.0));
+            }
+        });
+    });
+    if add {
+        audio::ui(Cue::Tap);
+        app.social.err.clear();
+        app.social.send(net::ToServer::FriendAdd { code: r.code.clone() });
+    }
+    if together {
+        app.board_pick = None;
+        app.sheet = Sheet::Friends;
+        app.social.open_stats_for(&r.code);
+    }
+    if back {
+        app.social.err.clear();
+        app.board_pick = None;
+    }
+}
+
 fn board_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
+    if let Some(r) = app.board_pick.clone() {
+        board_player(app, ctx, sr, &r);
+        return;
+    }
     let mut close = false;
+    let mut tapped = None;
     let mut pick = None;
     tall_sheet(ctx, sr, "board", 0.78, |ui, w, h| {
         if sheet_head(ui, "Leaderboard") {
@@ -2215,11 +2441,15 @@ fn board_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
         };
         let sub = |r: &net::BoardRow| format!("{} MMR · {} won of {} · {} hits", r.rating, r.wins, r.played, r.hits);
         let me = app.social.code.clone();
-        let line = |ui: &mut Ui, r: &net::BoardRow| {
-            let (rr, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
+        let mut line = |ui: &mut Ui, r: &net::BoardRow| {
+            let (rr, resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
+            if resp.clicked() {
+                tapped = Some(r.clone());
+            }
             let p = ui.painter();
             let mine = r.code == me;
-            p.rect_filled(rr, 10.0, if mine { Color32::from_rgba_unmultiplied(0xf2, 0xb6, 0x32, 30) } else { CARD });
+            let card = if resp.hovered() { Color32::from_white_alpha(28) } else { CARD };
+            p.rect_filled(rr, 10.0, if mine { Color32::from_rgba_unmultiplied(0xf2, 0xb6, 0x32, 30) } else { card });
             let medal = match r.rank {
                 1 => Some(GOLD),
                 2 => Some(Color32::from_rgb(0xc8, 0xcc, 0xd0)),
@@ -2271,6 +2501,11 @@ fn board_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
     if let Some(k) = pick {
         app.board = k;
         app.social.ask_board(k);
+    }
+    if let Some(r) = tapped {
+        audio::ui(Cue::Tap);
+        app.social.err.clear();
+        app.board_pick = Some(r);
     }
     if close {
         app.sheet = Sheet::None;
@@ -2592,9 +2827,8 @@ fn bug_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
         ui.label(RichText::new("What happened, and what were you doing? The FlunkCie gets it with your game's version and its last log lines; nothing else.").color(MUTED).size(14.0));
         text_field(ui, "bug", egui::TextEdit::multiline(&mut app.bug_text).hint_text("The ball flew sideways when…").char_limit(crate::net::BUG_TEXT).desired_rows(5).desired_width(w));
         let busy = app.social.bug_busy;
-        if let Some((ok, msg)) = &app.social.bug_res {
-            let (t, c) = if *ok { (format!("{CHECK} Sent, thank you!"), GOOD) } else { (msg.clone(), BAD) };
-            ui.label(RichText::new(t).color(c).size(14.0));
+        if let Some((false, msg)) = &app.social.bug_res {
+            ui.label(RichText::new(msg.clone()).color(BAD).size(14.0));
         }
         if big(ui, if busy { "SENDING…" } else { "SEND" }, true, w).clicked() && !busy && !app.bug_text.trim().is_empty() {
             send = true;
@@ -2604,38 +2838,16 @@ fn bug_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
     if send {
         app.send_bug();
     }
-    if app.social.bug_res.as_ref().map_or(false, |r| r.0) && !app.bug_text.is_empty() {
+    // it got there: say thanks and go back to the settings, where it was opened
+    if app.social.bug_res.as_ref().is_some_and(|r| r.0) {
         app.bug_text.clear();
+        app.lock_note = Some((format!("{CHECK} Thank you! The FlunkCie got your report"), 2.6));
+        audio::ui(Cue::Chime);
+        close = true;
     }
     if close {
         app.social.bug_res = None;
-        app.sheet = Sheet::None;
-    }
-}
-
-fn rules_sheet(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
-    let mut close = false;
-    sheet(ctx, sr, "rules", sr.height() * 0.72, |ui, w| {
-        if sheet_head(ui, "The rulebook") {
-            close = true;
-        }
-        for (h, b) in [
-            ("Throw", "Flick the ball up at the bottle in the middle. Throw while the moving ring is small for a bonus. Spin it in circles first for a curveball."),
-            ("Hit it?", "When the bottle falls your team drinks. Hold DRINK, but let go before the gauge goes red or you choke and spill."),
-            ("Run", "The other team runs: tap L and R in turn. One fetches the ball, one stands the bottle up, then both go back behind their line. Online, everyone taps for their own runner and holds DRINK for their own beer."),
-            ("STOP", "When they are back, let go of your beer. Drinking after STOP is a foul."),
-            ("The referee", "Fouls only count when the ref sees them. Watch the light on the grass: that is where he is looking. When he smokes, he sees nothing."),
-            ("Strafbier", "A foul he sees costs a full extra beer. Knock over a beer with your throw and it's always seen: a Strafbier for whoever's beer it was, so aim for theirs, never your own."),
-            ("Sneak sip", "Drink any time with SNEAK SIP. It takes a while, and if the ref looks your way you get a Strafbier."),
-            ("Winning", "Players who empty their bottle leave the pitch. The first team with nobody left wins."),
-        ] {
-            ui.label(RichText::new(h).font(bold(16.0)).color(Color32::WHITE).size(17.0));
-            ui.label(RichText::new(b).color(MUTED));
-        }
-        close |= done_row(ui, w);
-    });
-    if close {
-        app.sheet = Sheet::None;
+        app.sheet = Sheet::Settings;
     }
 }
 

@@ -1,6 +1,6 @@
 package nl.flunkcie.flunkiebal;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -8,6 +8,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.provider.Settings;
 import android.os.Build;
@@ -17,14 +19,25 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.speech.tts.TextToSpeech;
+import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.Log;
+import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 
 /**
  * The game itself is native code (libflunkiebal.so, see src/lib.rs: android_main). This activity
@@ -36,7 +49,6 @@ public class MainActivity extends NativeActivity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
-    private volatile String textAnswer = null;
     private volatile String insets = "0,0,0,0";
     /** The game is on screen: notifications wait (the game shows invites and messages itself). */
     static volatile boolean looking = false;
@@ -57,7 +69,9 @@ public class MainActivity extends NativeActivity {
         w.setAttributes(lp);
         super.onCreate(state);
         hideSystemBars();
+        showSplash();
         tts = new TextToSpeech(this, status -> ttsReady = status == TextToSpeech.SUCCESS);
+        watchKeyboard();
         opened(getIntent());
     }
 
@@ -70,6 +84,12 @@ public class MainActivity extends NativeActivity {
     private void opened(Intent i) {
         if (i == null) return;
         String o = i.getStringExtra("open");
+        // an invite link (https://game.flunkcie.nl/join/CODE)
+        Uri u = Intent.ACTION_VIEW.equals(i.getAction()) ? i.getData() : null;
+        if (o == null && u != null && u.getPath() != null && u.getPath().startsWith("/join/")) {
+            String code = u.getLastPathSegment();
+            if (code != null && code.matches("[A-Za-z0-9]{1,12}")) o = "room:" + code.toUpperCase();
+        }
         if (o != null) {
             Log.i(TAG, "opened for " + o);
             open = o;
@@ -284,88 +304,260 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /** The share sheet (an invite link to a room). */
+    public void shareText(String text) {
+        ui.post(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_SEND);
+                i.setType("text/plain");
+                i.putExtra(Intent.EXTRA_TEXT, text);
+                startActivity(Intent.createChooser(i, "Invite to FlunkieBal"));
+            } catch (Exception e) {
+                Log.w(TAG, "shareText", e);
+            }
+        });
+    }
+
     public void leave() {
         ui.post(() -> moveTaskToBack(true));
     }
 
-    /** A text prompt with the phone's keyboard. The answer waits for pollText. */
-    public void askText(String field, String current) {
-        textAnswer = null;
-        ui.post(() -> showPrompt(field, current));
+    // ---------- typing ----------
+    // The game draws the text field itself (src/ui.rs: typing_bar), just above the keyboard. What's typed
+    // goes into this EditText, which nobody sees: it has the keyboard's input connection, the game reads
+    // it every frame (textState). Keys the keyboard sends as key presses (backspace, enter on some
+    // keyboards) land in the game's input queue instead; it hands them back here (textKey, textInsert).
+    private EditText typer;
+    private volatile String typerField = null;
+    private volatile String typerText = "";
+    private volatile int typerSel = 0;
+    /** 0 typing, 1 finished, 2 finished with the keyboard's enter/send/done */
+    private volatile int typerEnd = 0;
+    /** The keyboard's height in pixels; -1 where Android doesn't say (before 11). */
+    private volatile int imeHeight = Build.VERSION.SDK_INT >= 30 ? 0 : -1;
+    private boolean imeShown = false;
+
+    /** Start typing into this field (see configure), with its text so far. */
+    public void startText(String field, String current) {
+        typerField = field;
+        typerText = current;
+        typerSel = current.length();
+        typerEnd = 0;
+        ui.post(() -> {
+            EditText ed = typer();
+            configure(ed, field);
+            ed.setText(current);
+            ed.setSelection(ed.getText().length());
+            ed.requestFocus();
+            InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (im != null) {
+                im.restartInput(ed);
+                im.showSoftInput(ed, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
     }
 
-    /** "=text" when OK was pressed, "!" when cancelled, null while the prompt is open. */
-    public String pollText() {
-        String a = textAnswer;
-        if (a != null) textAnswer = null;
-        return a;
+    /** The game is done with the field (its own DONE, or a tap elsewhere). */
+    public void endText() {
+        if (typerEnd == 0) typerEnd = 1;
+        ui.post(this::hideKeyboard);
     }
 
-    private void showPrompt(String field, String current) {
-        EditText ed = new EditText(this);
+    /** "field\u001fselection\u001fend\u001ftext" while a field is being typed in (end: see typerEnd), null otherwise.
+     *  A finished field is reported once more, then forgotten. */
+    public String textState() {
+        String f = typerField;
+        if (f == null) return null;
+        int end = typerEnd;
+        if (end != 0) typerField = null;
+        return f + "\u001f" + typerSel + "\u001f" + end + "\u001f" + typerText;
+    }
+
+    public int imeHeight() {
+        return imeHeight;
+    }
+
+    /** A key the keyboard sent as a key press, from the game's input queue. */
+    public void textKey(int code) {
+        ui.post(() -> {
+            if (typer == null || typerField == null) return;
+            typer.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+            typer.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+        });
+    }
+
+    public void textInsert(String t) {
+        ui.post(() -> {
+            if (typer == null || typerField == null) return;
+            int a = Math.max(0, typer.getSelectionStart()), b = Math.max(0, typer.getSelectionEnd());
+            typer.getText().replace(Math.min(a, b), Math.max(a, b), t);
+        });
+    }
+
+    private void hideKeyboard() {
+        if (typer == null) return;
+        InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (im != null) im.hideSoftInputFromWindow(typer.getWindowToken(), 0);
+        typer.clearFocus();
+        hideSystemBars();
+    }
+
+    private EditText typer() {
+        if (typer != null) return typer;
+        EditText ed = new EditText(this) {
+            @Override
+            protected void onSelectionChanged(int start, int end) {
+                super.onSelectionChanged(start, end);
+                typerSel = Math.max(0, end);
+            }
+        };
+        // there, focusable and taking the keyboard, but a pixel in a corner nobody sees
+        ed.setAlpha(0f);
+        ed.setCursorVisible(false);
+        ed.setBackground(null);
+        ed.setTextSize(1f);
+        ed.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        addContentView(ed, new FrameLayout.LayoutParams(1, 1));
+        ed.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            public void afterTextChanged(Editable e) {
+                typerText = e.toString();
+            }
+        });
+        ed.setOnEditorActionListener((v, action, ev) -> {
+            if (typerField == null) return false;
+            // enter/send/done: the field is finished, as pressing enter on a computer
+            if (typerEnd == 0) typerEnd = 2;
+            hideKeyboard();
+            return true;
+        });
+        typer = ed;
+        return ed;
+    }
+
+    /** The keyboard for each of the game's fields (ui.rs: text_field's names). */
+    private void configure(EditText ed, String field) {
         ed.setSingleLine(true);
-        String title;
+        ed.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
         switch (field) {
             case "code":
-                title = "Match code";
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(4), new InputFilter.AllCaps() });
                 break;
             case "friendcode":
-                title = "Friend code";
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(8), new InputFilter.AllCaps() });
                 break;
             case "loginuser":
-                title = "Username";
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(16) });
                 break;
             case "loginpass":
-                title = "Password";
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(128) });
                 break;
             case "bug":
-                title = "What went wrong?";
                 ed.setSingleLine(false);
-                ed.setMinLines(3);
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(1000) });
                 break;
             case "chat":
-                title = "Message";
+                ed.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(300) });
                 break;
             default:
-                title = "Your name";
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(16) });
         }
-        ed.setText(current);
-        ed.setSelection(ed.getText().length());
-        FrameLayout box = new FrameLayout(this);
-        int pad = (int) (22 * getResources().getDisplayMetrics().density);
-        box.setPadding(pad, pad / 2, pad, 0);
-        box.addView(ed);
-        AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(title)
-                .setView(box)
-                .setPositiveButton(android.R.string.ok, (x, y) -> textAnswer = "=" + ed.getText())
-                .setNegativeButton(android.R.string.cancel, (x, y) -> textAnswer = "!")
-                .setOnCancelListener(x -> textAnswer = "!")
-                .create();
-        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        d.setOnDismissListener(x -> hideSystemBars());
-        d.show();
-        ed.requestFocus();
+    }
+
+    /** How tall the keyboard is (Android 11 and up), and when it goes away (back) the field is finished. */
+    private void watchKeyboard() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        getWindow().getDecorView().setOnApplyWindowInsetsListener((v, wi) -> {
+            boolean shown = wi.isVisible(WindowInsets.Type.ime());
+            imeHeight = shown ? wi.getInsets(WindowInsets.Type.ime()).bottom : 0;
+            if (imeShown && !shown && typerField != null && typerEnd == 0) {
+                typerEnd = 1;
+                if (typer != null) typer.clearFocus();
+            }
+            imeShown = shown;
+            return v.onApplyWindowInsets(wi);
+        });
+    }
+
+    // ---------- the splash ----------
+    /** The game draws nothing until its models, renderer and fonts are ready (seconds on a phone), and
+     *  the window's surface is the game's: without this it's black until then. A window of its own
+     *  over the game, gone at the first real frame (splashDone). Not focusable, so the game keeps input. */
+    private Dialog splash;
+
+    private void showSplash() {
+        try {
+            float dp = getResources().getDisplayMetrics().density;
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setGravity(Gravity.CENTER);
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(R.mipmap.ic_launcher_fg);
+            col.addView(icon, new LinearLayout.LayoutParams((int) (200 * dp), (int) (200 * dp)));
+            TextView name = new TextView(this);
+            name.setText("FLUNKIEBAL");
+            name.setTextColor(0xFFF2B632);
+            name.setTextSize(28);
+            name.setLetterSpacing(0.08f);
+            name.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+            col.addView(name, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            ProgressBar spin = new ProgressBar(this);
+            spin.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFFF2B632));
+            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams((int) (36 * dp), (int) (36 * dp));
+            sp.topMargin = (int) (28 * dp);
+            col.addView(spin, sp);
+
+            Dialog d = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+            d.setCancelable(false);
+            d.setContentView(col);
+            Window w = d.getWindow();
+            w.setBackgroundDrawable(new ColorDrawable(getColor(R.color.pitch_night)));
+            w.setWindowAnimations(0);
+            w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            WindowManager.LayoutParams lp = w.getAttributes();
+            if (Build.VERSION.SDK_INT >= 28) {
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
+            w.setAttributes(lp);
+            hideSystemBars(w);
+            d.show();
+            splash = d;
+        } catch (Exception e) {
+            Log.w(TAG, "splash", e);
+        }
+    }
+
+    /** The game has drawn its first frames: the splash goes. */
+    public void splashDone() {
+        ui.post(() -> {
+            if (splash == null) return;
+            try {
+                splash.dismiss();
+            } catch (Exception e) {
+                Log.w(TAG, "splash", e);
+            }
+            splash = null;
+        });
     }
 
     // ---------- the window ----------
     @SuppressWarnings("deprecation")
     private void hideSystemBars() {
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+        hideSystemBars(getWindow());
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void hideSystemBars(Window w) {
+        w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
     }
