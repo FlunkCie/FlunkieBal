@@ -24,7 +24,7 @@ impl Server {
         Server::start_keeping_data(port)
     }
     fn start_keeping_data(port: u16) -> Server {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_flunkiebal-server")).arg(port.to_string()).env("FLUNKI_LOG", "debug").env("FLUNKI_DATA", std::env::temp_dir().join(format!("flunkiebal-test-{port}.json"))).stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_flunkiebal-server")).arg(port.to_string()).env("FLUNKI_LOG", "debug").env("FLUNKI_NEWS_KEY", "test-news-key").env("FLUNKI_DATA", std::env::temp_dir().join(format!("flunkiebal-test-{port}.json"))).stdout(Stdio::piped()).spawn().unwrap();
         let out = child.stdout.take().unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
@@ -61,6 +61,8 @@ struct Bot {
     err: Option<String>,
     closed: Option<String>,
     hb: Instant,
+    tourney: Option<Tourney>,
+    queued: Option<(u32, u32)>,
 }
 async fn open(url: &str) -> Ws {
     for _ in 0..50 {
@@ -73,7 +75,7 @@ async fn open(url: &str) -> Ws {
 }
 impl Bot {
     async fn new(url: &str) -> Bot {
-        Bot { ws: open(url).await, g: Game::new(1), id: 0, code: String::new(), token: String::new(), members: vec![], phase: 0, notices: vec![], rejects: vec![], err: None, closed: None, hb: Instant::now() }
+        Bot { ws: open(url).await, g: Game::new(1), id: 0, code: String::new(), token: String::new(), members: vec![], phase: 0, notices: vec![], rejects: vec![], err: None, closed: None, hb: Instant::now(), tourney: None, queued: None }
     }
     async fn send(&mut self, m: ToServer) {
         let _ = self.ws.send(Message::Text(serde_json::to_string(&m).unwrap().into())).await;
@@ -110,6 +112,8 @@ impl Bot {
                         self.g.apply_snapshot(&s, a);
                     }
                     FromServer::Notice { title, sub } => self.notices.push(format!("{title} | {sub}")),
+                    FromServer::Tourney { tourney } => self.tourney = Some(tourney),
+                    FromServer::Queued { n, wait } => self.queued = Some((n, wait)),
                     FromServer::Reject { why, .. } => self.rejects.push(why),
                     FromServer::Err { msg, .. } => self.err = Some(msg),
                     FromServer::Closed { why } => self.closed = Some(why),
@@ -137,10 +141,10 @@ async fn creds(url: &str, name: &str) -> (String, String) {
 async fn pair(s: &Server) -> (Bot, Bot) {
     let look = [0u8; 7];
     let mut a = Bot::new(&s.url).await;
-    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look, me: creds(&s.url, "Anna").await, wear: [0; 8] }).await;
+    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look, me: creds(&s.url, "Anna").await, wear: [0; 8], beer: 0, ball: 0 }).await;
     a.run(0.2).await;
     let mut b = Bot::new(&s.url).await;
-    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look, me: creds(&s.url, "Bram").await, wear: [0; 8] }).await;
+    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look, me: creds(&s.url, "Bram").await, wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
     b.run(0.2).await;
     a.run(0.1).await;
     assert_eq!(a.members.len(), 2);
@@ -199,10 +203,18 @@ async fn whole_match_with_bots() {
     let _ = Foot::L;
     // someone joining between matches gets the lobby, not the finished match
     let mut c = Bot::new(&s.url).await;
-    c.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Cato".into(), look: [0; 7], me: creds(&s.url, "Cato").await, wear: [0; 8] }).await;
+    c.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Cato".into(), look: [0; 7], me: creds(&s.url, "Cato").await, wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
     c.run(0.4).await;
     assert!(c.err.is_none(), "{:?}", c.err);
     assert_eq!(c.g.pred.last_q, 0, "no snapshots for them yet");
+    // a while after the result, the room is a lobby again
+    for _ in 0..40 {
+        a.run(0.3).await;
+        if a.phase == PHASE_LOBBY {
+            break;
+        }
+    }
+    assert_eq!(a.phase, PHASE_LOBBY);
     a.send(ToServer::Start).await;
     c.run(0.4).await;
     assert!(c.g.mirror, "they're in the next match");
@@ -298,7 +310,7 @@ async fn bad_requests_are_told() {
     let (mut a, mut b) = pair(&s).await;
     // an old game
     let mut old = Bot::new(&s.url).await;
-    old.send(ToServer::Host { v: 1, name: "Old".into(), look: [0; 7], me: Default::default(), wear: [0; 8] }).await;
+    old.send(ToServer::Host { v: 1, name: "Old".into(), look: [0; 7], me: Default::default(), wear: [0; 8], beer: 0, ball: 0 }).await;
     old.run(0.2).await;
     assert!(old.err.as_deref().is_some_and(|e| e.contains("out of date")), "{:?}", old.err);
     assert!(s.logged("has protocol 1"));
@@ -315,10 +327,24 @@ async fn bad_requests_are_told() {
     a.send(ToServer::Start).await;
     a.run(0.2).await;
     b.run(0.2).await;
+    // somebody coming in now watches: a seat on no team, the match goes on showing, nobody waits for them
     let mut late = Bot::new(&s.url).await;
-    late.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Late".into(), look: [0; 7], me: creds(&s.url, "Late").await, wear: [0; 8] }).await;
-    late.run(0.2).await;
-    assert!(late.err.as_deref().is_some_and(|e| e.contains("already started")));
+    late.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Late".into(), look: [0; 7], me: creds(&s.url, "Late").await, wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
+    late.run(0.6).await;
+    assert!(late.err.is_none(), "{:?}", late.err);
+    assert_eq!(late.members.iter().find(|m| m.id == late.id).map(|m| m.team), Some(SPECTATOR));
+    assert_eq!(late.phase, PHASE_PLAYING);
+    assert!(late.g.mirror && late.g.my_team.is_none());
+    drop(late);
+    a.run(0.3).await;
+    // the kick-off: nobody throws until it's over
+    assert!(!a.g.local_aiming() && !b.g.local_aiming(), "nobody throws during the kick-off");
+    let t0 = Instant::now();
+    while !(a.g.local_aiming() || b.g.local_aiming()) {
+        assert!(t0.elapsed().as_secs_f32() < flunkiebal_core::game::KICKOFF + 5.0, "the kick-off never ended");
+        a.run(0.05).await;
+        b.run(0.05).await;
+    }
     let thrower = if a.g.local_aiming() { &mut a } else { &mut b };
     assert!(thrower.g.local_aiming());
     let i = thrower.throw_spec();
@@ -356,6 +382,7 @@ struct Pal {
     owned: Vec<u8>,
     gains: Vec<(i64, String)>,
     board: Option<(u8, Vec<BoardRow>, Option<BoardRow>)>,
+    pics: Vec<(String, u32, String)>,
 }
 impl Pal {
     /// Log in with a kept session, or with no code, sign up as `name` (without its spaces).
@@ -373,7 +400,7 @@ impl Pal {
         p
     }
     async fn open(url: &str) -> Pal {
-        Pal { ws: open(url).await, code: String::new(), secret: String::new(), friends: vec![], requests: vec![], sent: vec![], said: vec![], history: vec![], invites: vec![], err: None, user: String::new(), name: String::new(), progress: None, auth_err: None, notes: vec![], latest: None, coins: None, owned: vec![], gains: vec![], board: None }
+        Pal { ws: open(url).await, code: String::new(), secret: String::new(), friends: vec![], requests: vec![], sent: vec![], said: vec![], history: vec![], invites: vec![], err: None, user: String::new(), name: String::new(), progress: None, auth_err: None, notes: vec![], latest: None, coins: None, owned: vec![], gains: vec![], board: None, pics: vec![] }
     }
     /// Send a login or sign-up and wait for the answer (hashing takes a moment).
     async fn auth(&mut self, m: ToServer) {
@@ -418,6 +445,7 @@ impl Pal {
                         }
                     }
                     FromServer::Board { by, rows, me } => self.board = Some((by, rows, me)),
+                    FromServer::Pic { code, rev, png } => self.pics.push((code, rev, png)),
                     FromServer::SocialErr { msg } => self.err = Some(msg),
                     _ => {}
                 }
@@ -428,10 +456,12 @@ impl Pal {
 
 /// A phone's background check, over plain HTTP like the app's: (status, body).
 async fn notes_check(s: &Server, code: &str, secret: &str, after: u64) -> (u16, String) {
+    post(s, NOTES_PATH, &serde_json::to_string(&NotesReq { code: code.into(), secret: secret.into(), after }).unwrap()).await
+}
+async fn post(s: &Server, path: &str, body: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = serde_json::to_string(&NotesReq { code: code.into(), secret: secret.into(), after }).unwrap();
     let mut t = TcpStream::connect(s.url.trim_start_matches("ws://")).await.unwrap();
-    t.write_all(format!("POST {NOTES_PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    t.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
     let mut res = String::new();
     tokio::time::timeout(Duration::from_secs(5), t.read_to_string(&mut res)).await.unwrap().unwrap();
     let st = res.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
@@ -470,9 +500,10 @@ async fn friends_from_request_to_invite() {
     assert_eq!(a.friends[0].name, "Bram");
     assert!(a.friends[0].online);
     // what they're up to
-    b.send(ToServer::SStatus { status: STATUS_MATCH }).await;
+    b.send(ToServer::SStatus { status: STATUS_MATCH, room: "AB12".into() }).await;
     a.run().await;
     assert_eq!(a.friends[0].status, STATUS_MATCH);
+    assert_eq!(a.friends[0].room, "AB12", "friends see the room, to watch it");
     // a live message
     a.send(ToServer::Say { to: b.code.clone(), text: "  hoi \u{7}Bram  ".into() }).await;
     b.run().await;
@@ -486,7 +517,7 @@ async fn friends_from_request_to_invite() {
     assert_eq!(b.friends[0].unread, 0, "opening reads it");
     // an invite
     let mut host = Bot::new(&s.url).await;
-    host.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (a.code.clone(), a.secret.clone()), wear: [0; 8] }).await;
+    host.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (a.code.clone(), a.secret.clone()), wear: [0; 8], beer: 0, ball: 0 }).await;
     host.run(0.2).await;
     a.send(ToServer::Invite { to: b.code.clone(), room: "ZZZZ".into() }).await;
     a.run().await;
@@ -518,6 +549,21 @@ async fn friends_from_request_to_invite() {
     assert_eq!(r.build, APP_BUILD);
     assert_eq!(r.notes.iter().map(|n| (n.kind, n.text.as_str())).collect::<Vec<_>>(), vec![(NOTE_INVITE, ""), (NOTE_MSG, "while you were out")]);
     assert_eq!(notes_check(&s, &bc, "wrong", 0).await.0, 403, "only with the secret");
+    // news from the FlunkCie: only with the key, then for him too, while he's away
+    let news = |key: &str, to: &str| serde_json::to_string(&NewsReq { key: key.into(), title: "Toernooi".into(), text: "Friday in the Vondelpark".into(), to: to.into() }).unwrap();
+    assert_eq!(post(&s, NEWS_PATH, &news("wrong", "")).await.0, 403, "only with the key");
+    let (st, r) = post(&s, NEWS_PATH, &news("test-news-key", "")).await;
+    assert_eq!((st, r.as_str()), (200, r#"{"sent":2}"#), "both accounts");
+    assert_eq!(post(&s, NEWS_PATH, &news("test-news-key", "nobody")).await.1, r#"{"sent":0}"#);
+    let r: NotesResp = serde_json::from_str(&notes_check(&s, &bc, &bs, seen).await.1).unwrap();
+    let n = r.notes.last().unwrap();
+    assert_eq!((n.kind, n.name.as_str(), n.text.as_str(), n.from.as_str()), (NOTE_NEWS, "Toernooi", "Friday in the Vondelpark", ""));
+    let mut got_news = false;
+    for _ in 0..3 {
+        a.run().await;
+        got_news |= a.notes.iter().any(|n| n.kind == NOTE_NEWS);
+    }
+    assert!(got_news, "online, it comes at once");
     // back in the game, the invite is waiting for him, once
     let b2 = Pal::login(&s.url, &bc, &bs, "Bram").await;
     assert_eq!(b2.invites, vec![("Anna".to_string(), host.code.clone())]);
@@ -590,6 +636,29 @@ async fn emotes_reach_the_others_only() {
 }
 
 #[tokio::test]
+async fn chat_reaches_the_others_cleaned_and_slowed() {
+    let s = Server::start(18830);
+    let (mut a, mut b) = pair(&s).await;
+    let id = a.id;
+    a.send(ToServer::Chat { text: "  hello\u{7}   there  ".into() }).await;
+    a.send(ToServer::Chat { text: "too soon".into() }).await; // within 0.4 s: dropped
+    a.send(ToServer::Chat { text: "   ".into() }).await; // nothing: dropped
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    a.send(ToServer::Chat { text: "x".repeat(500) }).await;
+    let mut got = vec![];
+    let t0 = Instant::now();
+    while t0.elapsed().as_millis() < 900 {
+        if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(Duration::from_millis(50), b.ws.next()).await {
+            if let FromServer::Chat { text, from } = serde_json::from_str::<FromServer>(&t).unwrap() {
+                got.push((text, from));
+            }
+        }
+    }
+    assert_eq!(got, vec![("hello there".to_string(), id), ("x".repeat(ROOM_CHAT), id)]);
+    a.run(0.2).await;
+}
+
+#[tokio::test]
 async fn matches_count_for_stats_between_friends() {
     let mut s = Server::start(18797);
     // an old data file, from before there were stats, still loads
@@ -626,10 +695,10 @@ async fn matches_count_for_stats_between_friends() {
     assert_eq!(got.unwrap(), PairStats::default());
     // a match against each other
     let mut a = Bot::new(&s.url).await;
-    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (pa.code.clone(), pa.secret.clone()), wear: [0; 8] }).await;
+    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (pa.code.clone(), pa.secret.clone()), wear: [0; 8], beer: 0, ball: 0 }).await;
     a.run(0.2).await;
     let mut b = Bot::new(&s.url).await;
-    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look: [0; 7], me: (pb.code.clone(), pb.secret.clone()), wear: [0; 8] }).await;
+    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look: [0; 7], me: (pb.code.clone(), pb.secret.clone()), wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
     b.run(0.2).await;
     a.run(0.1).await;
     a.send(ToServer::Start).await;
@@ -794,7 +863,7 @@ async fn bot_for_a_phone() {
     let secs: u64 = std::env::var("FLUNKI_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
     let mut b = Bot::new(&url).await;
     let me = (std::env::var("FLUNKI_CODE").unwrap_or_default(), std::env::var("FLUNKI_SECRET").unwrap_or_default());
-    b.send(ToServer::Join { v: PROTOCOL, code, name: "Bot".into(), look: [0; 7], me, wear: [0; 8] }).await;
+    b.send(ToServer::Join { v: PROTOCOL, code, name: "Bot".into(), look: [0; 7], me, wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
     b.run(0.5).await;
     println!("joined as {} ({:?})", b.id, b.err);
     let t0 = Instant::now();
@@ -844,21 +913,34 @@ async fn coins_bets_shop_and_leaderboard() {
     assert!(rows.is_empty() && me.is_none(), "nobody has played yet");
     // a room with a bet
     let mut a = Bot::new(&s.url).await;
-    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (pa.code.clone(), pa.secret.clone()), wear: [0; 8] }).await;
+    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (pa.code.clone(), pa.secret.clone()), wear: [0; 8], beer: 0, ball: 0 }).await;
     a.run(0.2).await;
     let mut b = Bot::new(&s.url).await;
-    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look: [0; 7], me: (pb.code.clone(), pb.secret.clone()), wear: [0; 8] }).await;
+    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look: [0; 7], me: (pb.code.clone(), pb.secret.clone()), wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
     b.run(0.2).await;
     // more than anyone has
-    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 250 }).await;
+    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 250, bet: 0, tourney: 0 }).await;
     a.run(0.1).await;
+    // nobody has agreed yet: no start
+    a.send(ToServer::Start).await;
+    a.run(0.3).await;
+    assert_eq!(a.phase, PHASE_LOBBY);
+    assert!(a.notices.iter().any(|n| n.contains("Not everyone's in") && n.contains("Bram")), "{:?}", a.notices);
+    a.send(ToServer::BetAgree { yes: true }).await;
+    b.send(ToServer::BetAgree { yes: true }).await;
+    b.run(0.2).await;
     a.send(ToServer::Start).await;
     a.run(0.3).await;
     assert_eq!(a.phase, PHASE_LOBBY);
     assert!(a.notices.iter().any(|n| n.contains("hasn't got 250 coins")), "{:?}", a.notices);
     // a stake that isn't on the list is ignored
-    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 33 }).await;
-    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 50 }).await;
+    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 33, bet: 0, tourney: 0 }).await;
+    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 50, bet: 0, tourney: 0 }).await;
+    a.run(0.2).await;
+    // a new bet: everyone says yes again
+    a.send(ToServer::BetAgree { yes: true }).await;
+    b.send(ToServer::BetAgree { yes: true }).await;
+    b.run(0.2).await;
     a.send(ToServer::Start).await;
     b.run(0.3).await;
     assert_eq!(b.phase, PHASE_PLAYING);
@@ -870,7 +952,8 @@ async fn coins_bets_shop_and_leaderboard() {
     let mut pa = Pal::login(&s.url, &pa.code, &pa.secret, "Anna").await;
     let mut pb = Pal::login(&s.url, &pb.code, &pb.secret, "Bram").await;
     let (w, l) = if a_won { (&mut pa, &mut pb) } else { (&mut pb, &mut pa) };
-    assert_eq!(w.coins, Some(START_COINS - 50 + 100 + WIN_COINS), "the pot and the win\n{}", s.dump());
+    // the pot, the win, and the day's first win
+    assert_eq!(w.coins, Some(START_COINS - 50 + 100 + WIN_COINS + FIRST_WIN_COINS), "the pot and the win\n{}", s.dump());
     assert_eq!(l.coins, Some(START_COINS - 50 + LOSS_COINS));
     // the leaderboards
     for by in [BOARD_RATING, BOARD_WINS, BOARD_COINS, BOARD_HITS] {
@@ -895,7 +978,9 @@ async fn coins_bets_shop_and_leaderboard() {
     w.send(ToServer::Buy { item: 6 }).await;
     w.run().await;
     assert_eq!(w.owned, vec![6]);
-    assert_eq!(w.coins, Some(START_COINS - 50 + 100 + WIN_COINS - 150));
+    // today's price: the day's featured items, or this window's flash deal, are cheaper
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(w.coins, Some(START_COINS - 50 + 100 + WIN_COINS + FIRST_WIN_COINS - price_at(6, secs).unwrap()));
     w.send(ToServer::Buy { item: 6 }).await;
     w.run().await;
     assert!(w.err.take().unwrap().contains("already"));
@@ -907,25 +992,28 @@ async fn bets_need_accounts_and_are_refunded_when_called_off() {
     let pa = Pal::login(&s.url, "", "", "Anna").await;
     let mut pb = Pal::login(&s.url, "", "", "Bram").await;
     let mut a = Bot::new(&s.url).await;
-    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (pa.code.clone(), pa.secret.clone()), wear: [0; 8] }).await;
+    a.send(ToServer::Host { v: PROTOCOL, name: "Anna".into(), look: [0; 7], me: (pa.code.clone(), pa.secret.clone()), wear: [0; 8], beer: 0, ball: 0 }).await;
     a.run(0.2).await;
     // nobody plays online without logging in
     let mut guest = Bot::new(&s.url).await;
-    guest.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Guest".into(), look: [0; 7], me: Default::default(), wear: [0; 8] }).await;
+    guest.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Guest".into(), look: [0; 7], me: Default::default(), wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
     guest.run(0.2).await;
     assert_eq!(guest.err.as_deref(), Some("Log in to play online"));
     guest.err = None;
-    guest.send(ToServer::Host { v: PROTOCOL, name: "Guest".into(), look: [0; 7], me: (pa.code.clone(), "wrong".into()), wear: [0; 8] }).await;
+    guest.send(ToServer::Host { v: PROTOCOL, name: "Guest".into(), look: [0; 7], me: (pa.code.clone(), "wrong".into()), wear: [0; 8], beer: 0, ball: 0 }).await;
     guest.run(0.2).await;
     assert_eq!(guest.err.as_deref(), Some("Log in to play online"));
     // a bet needs both teams
-    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 10 }).await;
+    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 10, bet: 0, tourney: 0 }).await;
+    a.send(ToServer::BetAgree { yes: true }).await;
     a.send(ToServer::Start).await;
     a.run(0.3).await;
     assert_eq!(a.phase, PHASE_LOBBY);
     assert!(a.notices.iter().any(|n| n.contains("both teams")), "{:?}", a.notices);
     let mut b = Bot::new(&s.url).await;
-    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look: [0; 7], me: (pb.code.clone(), pb.secret.clone()), wear: [0; 8] }).await;
+    b.send(ToServer::Join { v: PROTOCOL, code: a.code.clone(), name: "Bram".into(), look: [0; 7], me: (pb.code.clone(), pb.secret.clone()), wear: [0; 8], beer: 0, ball: 0, watch: false }).await;
+    b.run(0.2).await;
+    b.send(ToServer::BetAgree { yes: true }).await;
     b.run(0.2).await;
     a.send(ToServer::Start).await;
     b.run(0.3).await;
@@ -943,4 +1031,111 @@ async fn bets_need_accounts_and_are_refunded_when_called_off() {
     }
     let pb = Pal::login(&s.url, &pb.code, &pb.secret, "Bram").await;
     assert_eq!(pb.coins, Some(START_COINS));
+}
+
+/// Two people looking for a match are put in a room together, on different teams, at a random arena, and
+/// the match starts by itself.
+#[tokio::test]
+async fn matchmaking_makes_a_match() {
+    let s = Server::start(18803);
+    let look = [0u8; 7];
+    let mut a = Bot::new(&s.url).await;
+    a.send(ToServer::Queue { v: PROTOCOL, name: "Anna".into(), look, me: creds(&s.url, "Anna").await, wear: [0; 8], beer: 0, ball: 0 }).await;
+    a.run(0.3).await;
+    assert_eq!(a.queued.map(|q| q.0), Some(1), "looking, alone");
+    let mut b = Bot::new(&s.url).await;
+    b.send(ToServer::Queue { v: PROTOCOL, name: "Bram".into(), look, me: creds(&s.url, "Bram").await, wear: [0; 8], beer: 0, ball: 0 }).await;
+    let t0 = Instant::now();
+    while a.code.is_empty() || b.code.is_empty() {
+        assert!(t0.elapsed().as_secs_f32() < MM_WAIT + 5.0, "no match made\n{}", s.dump());
+        a.run(0.2).await;
+        b.run(0.2).await;
+    }
+    assert_eq!(a.code, b.code, "the same room");
+    a.run(0.3).await;
+    assert_eq!(a.members.len(), 2);
+    assert_ne!(a.members[0].team, a.members[1].team);
+    while b.phase != PHASE_PLAYING {
+        assert!(t0.elapsed().as_secs_f32() < MM_WAIT + MM_START + 8.0, "the match didn't start by itself\n{}", s.dump());
+        a.run(0.2).await;
+        b.run(0.2).await;
+    }
+    assert!(s.logged("made by matchmaking"), "{}", s.dump());
+}
+
+/// A tournament in a room: the bracket comes, the first match is the host's team against the computer's,
+/// and the other team watches it.
+#[tokio::test]
+async fn tourney_starts_with_the_people_apart() {
+    let s = Server::start(18798);
+    let (mut a, mut b) = pair(&s).await;
+    a.send(ToServer::Config { arena: "vondel".into(), diff: 1, stake: 0, bet: 0, tourney: 8 }).await;
+    a.run(0.2).await;
+    a.send(ToServer::Start).await;
+    a.run(0.4).await;
+    b.run(0.4).await;
+    let t = b.tourney.clone().expect("the bracket");
+    assert_eq!(t.size, 8);
+    assert_eq!(t.names.len(), 8);
+    let (x, y) = t.playing.expect("a match on");
+    assert!(t.human(x) != t.human(y), "people against the computer first: {:?}", t);
+    assert_eq!(b.phase, PHASE_PLAYING);
+    let watching = b.members.iter().filter(|m| m.team == SPECTATOR).count();
+    assert_eq!(watching, 1, "the other team watches this one");
+}
+
+#[tokio::test]
+async fn pictures_and_drill_boards() {
+    let s = Server::start(18806);
+    let mut pa = Pal::login(&s.url, "", "", "Anna").await;
+    let mut pb = Pal::login(&s.url, "", "", "Bram").await;
+    // a picture as big as a photo's PNG gets: far more than other messages may be
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(PIC_PX.to_be_bytes());
+    png.extend(PIC_PX.to_be_bytes());
+    png.extend((0..40_000u32).map(|i| (i * 7919 % 251) as u8));
+    let b64 = b64_encode(&png);
+    assert!(b64.len() > 50_000 && b64.len() <= PIC_MAX);
+    pa.send(ToServer::Pic { png: b64.clone() }).await;
+    pa.run().await;
+    assert_eq!(pa.pics.last().map(|p| (p.0.as_str(), p.1, p.2.len())), Some((pa.code.as_str(), 1, b64.len())), "the picture's taken\n{}", s.dump());
+    assert!(!s.logged("oversized"), "{}", s.dump());
+    // the connection's still there, and someone else can fetch it
+    pb.send(ToServer::PicGet { code: pa.code.clone() }).await;
+    pb.run().await;
+    assert_eq!(pb.pics.last().map(|p| (p.1, p.2 == b64)), Some((1, true)));
+    // not a PNG
+    pa.send(ToServer::Pic { png: b64_encode(b"GIF89a") }).await;
+    pa.run().await;
+    assert!(pa.err.take().is_some());
+    // the drills' boards: each account's best, the throwing drill's highest and the others' fastest
+    pa.send(ToServer::Drill { kind: 0, v: 900.0 }).await;
+    pa.send(ToServer::Drill { kind: 0, v: 700.0 }).await;
+    pb.send(ToServer::Drill { kind: 0, v: 1100.0 }).await;
+    pa.send(ToServer::Drill { kind: 1, v: 6.5 }).await;
+    pb.send(ToServer::Drill { kind: 1, v: 8.0 }).await;
+    pb.send(ToServer::Drill { kind: 1, v: 0.1 }).await;
+    pb.run().await;
+    pa.send(ToServer::Board { by: BOARD_DRILL }).await;
+    pa.run().await;
+    let (_, rows, me) = pa.board.take().unwrap();
+    assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.drill)).collect::<Vec<_>>(), vec![("Bram", 1100.0), ("Anna", 900.0)]);
+    assert_eq!((me.as_ref().unwrap().rank, rows[1].pic), (2, 1));
+    pa.send(ToServer::Board { by: BOARD_DRILL + 1 }).await;
+    pa.run().await;
+    let (_, rows, _) = pa.board.take().unwrap();
+    assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.drill)).collect::<Vec<_>>(), vec![("Anna", 6.5), ("Bram", 8.0)], "fastest first, an impossible time dropped");
+    // balls and beers are bought: the free ones aren't for sale, a cheap beer is
+    pa.send(ToServer::Buy { item: ball_item(0) }).await;
+    pa.run().await;
+    assert!(pa.err.take().unwrap().contains("not for sale"));
+    let dors = beer_item(10);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let price = price_at(dors, secs).unwrap();
+    assert!(price <= START_COINS);
+    pa.send(ToServer::Buy { item: dors }).await;
+    pa.run().await;
+    assert!(pa.owned.contains(&dors), "{:?}", pa.err);
+    assert_eq!(pa.coins, Some(START_COINS - price));
+    assert!(BEER_PRICES.iter().all(|&p| p <= BEER_PRICES[9]), "BuzzBallz is the dearest beer");
 }

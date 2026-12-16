@@ -109,6 +109,8 @@ pub struct Vis {
     pub pose: Pose,
     /// test hook: animate as if moving at this speed while standing still
     pub treadmill: f32,
+    /// where the right palm goes, whatever the pose (a screen only: online, the ball another person aims with)
+    pub hand_to: Option<Vec3>,
 }
 impl Vis {
     /// How far the can is up to the lips; it has to be picked up first.
@@ -118,7 +120,7 @@ impl Vis {
 }
 impl Default for Vis {
     fn default() -> Self {
-        Vis { init: false, yaw: 0.0, yaw_v: 0.0, last: Vec3::ZERO, speed: 0.0, accel: 0.0, gait: 0.0, w_bend: 0.0, w_sit: 0.0, w_cheer: 0.0, w_hold: 0.0, w_point: 0.0, w_reach: 0.0, w_drag: 0.0, w_smoke: 0.0, w_sip: 0.0, carry_t: 0.0, sip_t: 0.0, look: [0.0; 2], t: 0.0, seed: 0.0, pose: Pose::default(), treadmill: 0.0 }
+        Vis { init: false, yaw: 0.0, yaw_v: 0.0, last: Vec3::ZERO, speed: 0.0, accel: 0.0, gait: 0.0, w_bend: 0.0, w_sit: 0.0, w_cheer: 0.0, w_hold: 0.0, w_point: 0.0, w_reach: 0.0, w_drag: 0.0, w_smoke: 0.0, w_sip: 0.0, carry_t: 0.0, sip_t: 0.0, look: [0.0; 2], t: 0.0, seed: 0.0, pose: Pose::default(), treadmill: 0.0, hand_to: None }
     }
 }
 

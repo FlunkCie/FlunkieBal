@@ -28,10 +28,14 @@ pub struct Profile {
     pub hat: u8,
     /// body, build, hair and clothes (`body::Wear::to_bytes`)
     pub wear: [u8; 8],
+    /// the beer you drink: how your bottles look (`scene::BEERS`)
+    pub beer: u8,
+    /// the ball you throw (`scene::BALLS`)
+    pub ball: u8,
 }
 impl Default for Profile {
     fn default() -> Self {
-        Profile { name: "Player".into(), color: 0, skin: 1, hair: 1, shorts: 1, voice: 1, hat: 0, wear: crate::body::Wear::starter(0).to_bytes() }
+        Profile { name: "Player".into(), color: 0, skin: 1, hair: 1, shorts: 1, voice: 1, hat: 0, wear: crate::body::Wear::starter(0).to_bytes(), beer: 0, ball: 0 }
     }
 }
 
@@ -71,12 +75,18 @@ pub struct Settings {
     pub notify: bool,
     /// graphics: 0 low, 1 medium, 2 high (see `Quality`)
     pub quality: u8,
+    /// the player picked `quality` themselves; until then the game picks it for the device
+    /// (`app::auto_quality`) and steps it down if the device can't keep up
+    pub quality_picked: bool,
     /// Android: draw as often as the screen refreshes (90, 120 Hz) instead of at 60 Hz
     pub max_fps: bool,
+    /// TV graphics: cinematic mode as a sports broadcast (score bug, lower thirds, sweeps between shots), and
+    /// the match-up card at kick-off
+    pub broadcast: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { volume: 80, vibrate: true, sens: 1.0, trail: true, voices: true, notify: true, quality: 2, max_fps: false }
+        Settings { volume: 80, vibrate: true, sens: 1.0, trail: true, voices: true, notify: true, quality: 2, quality_picked: false, max_fps: false, broadcast: true }
     }
 }
 /// What a graphics level draws.
@@ -108,7 +118,7 @@ pub struct Save {
     pub profile: Profile,
     pub xp: u32,
     pub matches: Vec<MatchRec>,
-    pub train_pb: [Option<f32>; 3], // throw (hits), drink (s), run (s)
+    pub train_pb: [Option<f32>; 3], // throw (points), drink (s), run (s)
     pub tut_done: bool,
     pub settings: Settings,
     pub arena: String,
@@ -127,6 +137,8 @@ pub struct Save {
     /// the account's coins and the hats it bought, as the server last said (it keeps them)
     pub coins: u32,
     pub owned: Vec<u8>,
+    /// the newest build whose patch notes were shown here (`ui::PATCH_NOTES`)
+    pub seen_build: u32,
 }
 
 /// What of the save belongs to the account and is kept on the server for it.
@@ -138,6 +150,13 @@ struct Progress {
     matches: Vec<MatchRec>,
     train_pb: [Option<f32>; 3],
     tut_done: bool,
+}
+/// Until build 39 the throwing drill counted hits (up to 10); now it's points, `DRILL_HIT_PTS` a plain hit.
+fn points_pb(mut pb: [Option<f32>; 3]) -> [Option<f32>; 3] {
+    if let Some(v) = pb[0].filter(|v| *v <= crate::game::DRILL_THROWS as f32) {
+        pb[0] = Some(v * crate::game::DRILL_HIT_PTS);
+    }
+    pb
 }
 /// The latest matches the server keeps; the rest stay on this device only.
 const SYNC_MATCHES: usize = 100;
@@ -187,6 +206,7 @@ impl Save {
             s.arena = "vondel".into();
         }
         s.diff = s.diff.min(2);
+        s.train_pb = points_pb(s.train_pb);
         if needs_login() && s.user.is_empty() && (s.xp > 0 || !s.matches.is_empty() || s.train_pb.iter().any(|p| p.is_some())) {
             // earned before logging in was needed: put aside for the first account made on this device
             s.legacy = Some(s.progress());
@@ -211,7 +231,7 @@ impl Save {
         self.profile = p.profile;
         self.xp = p.xp;
         self.matches = p.matches;
-        self.train_pb = p.train_pb;
+        self.train_pb = points_pb(p.train_pb);
         self.tut_done = p.tut_done;
         true
     }
@@ -305,7 +325,7 @@ pub enum Unlock {
 }
 /// Whatever isn't in here you have from the start: three quick messages (Proost!, Nice throw!, Drink up!)
 /// and two emotes (Wave, Clap). Except the shop's hats (`proto::SHOP`), which are bought with coins.
-pub const UNLOCKS: [(u32, Unlock, &str); 28] = [
+pub const UNLOCKS: [(u32, Unlock, &str); 29] = [
     (2, Unlock::Shirt(6), "Teal shirt"),
     (2, Unlock::Hair(4), "Blond hair"),
     (2, Unlock::Shorts(3), "Khaki shorts"),
@@ -322,6 +342,7 @@ pub const UNLOCKS: [(u32, Unlock, &str); 28] = [
     (9, Unlock::Voice(3), "Bright voice"),
     (2, Unlock::Arena("evening"), "Vondelpark evening"),
     (9, Unlock::Arena("krakau"), "Krakau Hostel"),
+    (8, Unlock::Arena("moon"), "The moon"),
     (2, Unlock::Quick(8), "“GG”"),
     (2, Unlock::Emote(6), "Bow emote"),
     (3, Unlock::Quick(4), "“Oops…”"),
@@ -370,9 +391,19 @@ impl Save {
     pub fn level(&self) -> u32 {
         level_of(self.xp).lv
     }
-    /// A piece of clothing you may wear (0, nothing, always): free ones, or bought.
+    /// The ball you throw: the one picked if you have it (the shop sells them), else the free one.
+    pub fn my_ball(&self) -> u8 {
+        let b = self.profile.ball;
+        if self.has_item(crate::net::ball_item(b)) { b } else { 0 }
+    }
+    /// The beer you drink: the one picked if you have it, else the free one.
+    pub fn my_beer(&self) -> u8 {
+        let b = self.profile.beer;
+        if self.has_item(crate::net::beer_item(b)) { b } else { 0 }
+    }
+    /// A piece of clothing, a ball or a beer you may use (0, nothing, always): free ones, or bought.
     pub fn has_item(&self, id: u8) -> bool {
-        id == 0 || crate::net::clothes(id).is_some_and(|c| c.price == 0) || self.owned.contains(&id)
+        id == 0 || crate::net::clothes(id).is_some_and(|c| c.price == 0) || crate::net::ball_beer_price(id) == Some(0) || self.owned.contains(&id)
     }
     pub fn unlocked(&self, u: Unlock) -> bool {
         match u {

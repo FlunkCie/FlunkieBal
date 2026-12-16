@@ -21,11 +21,24 @@
   #boot .bar i { display: block; height: 100%; width: 40%; background: var(--gold); border-radius: 3px; animation: slide 1.1s ease-in-out infinite; }
   @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
   #boot-msg { opacity: .75; text-align: center; padding: 0 24px; }
+  /* the Android app, offered to Android browsers */
+  #apk { position: fixed; inset: 0; z-index: 6; display: none; align-items: flex-end; justify-content: center; background: rgba(6,10,8,.55);
+    font: 500 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); }
+  #apk.show { display: flex; }
+  #apk .card { width: min(440px, 100%); box-sizing: border-box; margin: 0 16px calc(16px + env(safe-area-inset-bottom, 0px)); padding: 20px;
+    background: #1d3a2b; border-radius: 18px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+  #apk h2 { margin: 0 0 6px; font: 900 24px/1.1 "Arial Black", Impact, sans-serif; color: var(--gold); letter-spacing: .02em; }
+  #apk p { margin: 0 0 16px; opacity: .85; }
+  #apk a, #apk button { display: block; width: 100%; box-sizing: border-box; padding: 13px; border: 0; border-radius: 12px; text-align: center;
+    font: 800 16px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; letter-spacing: .03em; text-decoration: none; cursor: pointer; }
+  #apk a { background: var(--gold); color: #1b1404; margin-bottom: 8px; }
+  #apk button { background: rgba(255,255,255,.1); color: var(--ink); }
 </style>
 </head>
 <body>
 <canvas id="game"></canvas>
 <div id="boot"><h1>FLUNKIEBAL</h1><div class="bar"><i></i></div><div id="boot-msg">Loading the Vondelpark…</div></div>
+<div id="apk"><div class="card"><h2>FLUNKIEBAL FOR ANDROID</h2><p id="apk-msg">The app runs smoother than the browser, works without the internet and tells you when friends invite you.</p><a id="apk-get" href="https://flunkcie.nl/downloads/flunkiebal.apk" download>GET THE APP</a><button id="apk-no" type="button">NOT NOW</button></div></div>
 <div id="safe-probe" style="position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)"></div>
 <script>
   // safe area for the notch and the home bar: CSS env() and, in the Android app, the display cutout
@@ -56,6 +69,109 @@
       .then(function () { location.reload(); });
     return true;
   };
+  // updates: the server names the newest build, but only a page that's really served (version.json,
+  // written by the build) is worth reloading for. The game asks (flunkiCheckBuild) and reads
+  // flunkiServedBuild; flunkiReload starts over on it, by itself only once per build in a tab
+  window.flunkiServedBuild = undefined;
+  window.flunkiCheckBuild = function () {
+    fetch("./version.json?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) { if (j && typeof j.build === "number") window.flunkiServedBuild = j.build; }).catch(function () {});
+  };
+  window.flunkiReload = function (build, auto) {
+    try {
+      if (auto && sessionStorage.getItem("flunki-update") === String(build)) return false;
+      sessionStorage.setItem("flunki-update", String(build));
+    } catch (e) { if (auto) return false; }
+    var b = document.getElementById("boot"); b.className = "";
+    document.getElementById("boot-msg").textContent = "Updating to the new version…";
+    Promise.all([location.href.split("#")[0], "./"].map(function (u) { return fetch(u, { cache: "reload" }).catch(function () {}); }))
+      .then(function () { location.reload(); });
+    return true;
+  };
+  // notifications for invites and messages: through the service worker where there is one (Chrome on
+  // Android shows them no other way), else the page's own. A tapped one brings the game to the front
+  // and leaves what it was about in flunkiOpen ("room:CODE", "chat:CODE") for the game
+  window.flunkiOpen = null;
+  var swReg = null;
+  if ("serviceWorker" in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register("./sw.js").then(function (r) { swReg = r; }).catch(function () {});
+    navigator.serviceWorker.addEventListener("message", function (e) { if (e.data && e.data.open) window.flunkiOpen = e.data.open; });
+    try { navigator.serviceWorker.startMessages(); } catch (e) {}
+  }
+  window.flunkiNotify = function (title, body, tag, open) {
+    try {
+      if (!("Notification" in window) || Notification.permission !== "granted") return;
+      if (document.visibilityState === "visible" && document.hasFocus()) return;
+      var opts = { body: body, tag: tag, data: { open: open } };
+      if (swReg && swReg.showNotification) { swReg.showNotification(title, opts).catch(function () {}); return; }
+      var n = new Notification(title, opts);
+      n.onclick = function () { window.focus(); window.flunkiOpen = open; n.close(); };
+    } catch (e) {}
+  };
+  // browsers only ask for permission during a tap itself: the game says where its switches are
+  function askNotify(x, y) {
+    try {
+      if (!window.flunki_notify_hit || !window.flunki_notify_hit(x, y)) return;
+      if (!("Notification" in window) || Notification.permission !== "default") return;
+      var p = Notification.requestPermission();
+      if (p && p.catch) p.catch(function () {});
+    } catch (e) {}
+  }
+  // a profile picture: a file picker may only open during a tap, so the game says where its button is
+  // (flunki_pic_hit); the picked image's middle square, 96 px (proto::PIC_PX), goes to the game as a
+  // base64 PNG in flunkiPicked
+  function pickPic(x, y) {
+    try {
+      if (!window.flunki_pic_hit || !window.flunki_pic_hit(x, y)) return;
+      var inp = document.createElement("input");
+      inp.type = "file";
+      inp.accept = "image/*";
+      inp.onchange = function () {
+        var f = inp.files && inp.files[0];
+        if (!f) return;
+        var url = URL.createObjectURL(f), img = new Image();
+        img.onload = function () {
+          var n = 96, c = document.createElement("canvas"), s = Math.min(img.naturalWidth, img.naturalHeight);
+          c.width = c.height = n;
+          var g = c.getContext("2d");
+          g.imageSmoothingQuality = "high";
+          g.drawImage(img, (img.naturalWidth - s) / 2, (img.naturalHeight - s) / 2, s, s, 0, 0, n, n);
+          window.flunkiPicked = c.toDataURL("image/png").split(",")[1];
+          URL.revokeObjectURL(url);
+        };
+        img.src = url;
+      };
+      inp.click();
+    } catch (e) {}
+  }
+  // Android browsers get offered the app (proto::APK_URL): by itself once the game is up (not when
+  // following an invite link, and not again for 30 days after an answer), or from settings (flunkiApk)
+  (function () {
+    var el = document.getElementById("apk"), key = "flunki-apk";
+    window.flunkiAndroid = /Android/i.test(navigator.userAgent) && !window.FlunkiVoice;
+    function answered() { try { localStorage.setItem(key, String(Date.now())); } catch (e) {} }
+    window.flunkiApk = function () {
+      document.getElementById("apk-msg").textContent = "The app runs smoother than the browser, works without the internet and tells you when friends invite you.";
+      document.getElementById("apk-no").textContent = "NOT NOW";
+      el.className = "show";
+    };
+    document.getElementById("apk-get").addEventListener("click", function () {
+      answered();
+      document.getElementById("apk-msg").textContent = "Once it's downloaded, open the file to install it. Your phone may ask you to allow installing apps from your browser first.";
+      document.getElementById("apk-no").textContent = "DONE";
+    });
+    document.getElementById("apk-no").addEventListener("click", function () { answered(); el.className = ""; });
+    el.addEventListener("click", function (e) { if (e.target === el) { answered(); el.className = ""; } });
+    if (!window.flunkiAndroid || /[?&]join=/.test(location.search)) return;
+    var last = 0;
+    try { last = +localStorage.getItem(key) || 0; } catch (e) { return; }
+    if (Date.now() - last < 30 * 864e5) return;
+    var t = setInterval(function () {
+      if (document.getElementById("boot").className !== "done") return;
+      clearInterval(t);
+      setTimeout(window.flunkiApk, 2500);
+    }, 500);
+  })();
   window.addEventListener("error", function (e) {
     var st = (e.error && e.error.stack) || "";
     if (window.flunkiStale(e.message + " " + st)) return;
@@ -89,13 +205,13 @@
         }
       } catch (e) {}
     }
-    cv.addEventListener("touchend", function (e) { var t = e.changedTouches && e.changedTouches[0]; if (t) tryFocus(t.clientX, t.clientY); }, { passive: true });
-    cv.addEventListener("mouseup", function (e) { tryFocus(e.clientX, e.clientY); });
+    cv.addEventListener("touchend", function (e) { var t = e.changedTouches && e.changedTouches[0]; if (t) { tryFocus(t.clientX, t.clientY); askNotify(t.clientX, t.clientY); pickPic(t.clientX, t.clientY); } }, { passive: true });
+    cv.addEventListener("mouseup", function (e) { tryFocus(e.clientX, e.clientY); askNotify(e.clientX, e.clientY); pickPic(e.clientX, e.clientY); });
   })();
 </script>
 <script type="module">
-  import init, { flunki_cmd, flunki_back, flunki_text_hit } from "./flunkiebal.js?v=__BUILD__";
-  init({ module_or_path: new URL("./flunkiebal_bg.wasm?v=__BUILD__", import.meta.url) }).then(() => { window.flunki_cmd = flunki_cmd; window.flunki_back = flunki_back; window.flunki_text_hit = flunki_text_hit; }).catch(e => {
+  import init, { flunki_cmd, flunki_back, flunki_text_hit, flunki_notify_hit, flunki_pic_hit } from "./flunkiebal.js?v=__BUILD__";
+  init({ module_or_path: new URL("./flunkiebal_bg.wasm?v=__BUILD__", import.meta.url) }).then(() => { window.flunki_cmd = flunki_cmd; window.flunki_back = flunki_back; window.flunki_text_hit = flunki_text_hit; window.flunki_notify_hit = flunki_notify_hit; window.flunki_pic_hit = flunki_pic_hit; }).catch(e => {
     if (window.flunkiStale(String(e) + " " + (e && e.stack || ""))) return;
     document.getElementById("boot-msg").textContent = "Could not load the game: " + e;
   });

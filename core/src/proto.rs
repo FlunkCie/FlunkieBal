@@ -2,15 +2,15 @@
 //! screen is a mirror that draws ~20 full snapshots a second, moves things smoothly in between and
 //! predicts its own taps and throws until the server has acknowledged them.
 
-use crate::game::{AMode, Ev, Foot, Game, Mode, Sfx, State, StatEv, ThrowSpec, Who, BR, G, KD, CURVE_A};
+use crate::game::{AMode, Ev, Foot, Game, Mode, Sfx, State, StatEv, ThrowSpec, Who, BR, STEP};
 use glam::{vec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages change; a mismatch is told to the player instead of misbehaving.
-pub const PROTOCOL: u32 = 12;
+pub const PROTOCOL: u32 = 18;
 /// This build of the game. Bumped with every release (the APK's versionCode is read from here, see
 /// `android/app/build.gradle`); the server says which is the latest (`Latest`), so an old app can tell.
-pub const APP_BUILD: u32 = 18;
+pub const APP_BUILD: u32 = 42;
 /// Where the newest APK is.
 pub const APK_URL: &str = "https://flunkcie.nl/downloads/flunkiebal.apk";
 /// An invite link is this and the room's code: the web game joins it, and on Android it opens the app
@@ -24,7 +24,12 @@ pub fn join_code(link: &str) -> Option<String> {
 }
 pub const SNAP_HZ: f32 = 20.0;
 pub const MAX_PEOPLE: usize = 6;
-pub const ARENAS: [&str; 6] = ["vondel", "evening", "roof", "cafe", "club", "krakau"];
+pub const ARENAS: [&str; 7] = ["vondel", "evening", "roof", "cafe", "club", "krakau", "moon"];
+/// Gravity in an arena: the same everywhere, the moon too (it plays like any other pitch). An arena with
+/// gravity of its own gets it here, on the server and every screen alike.
+pub fn arena_gravity(_id: &str) -> f32 {
+    crate::game::G
+}
 
 /// Where the ball bounces back in an arena.
 pub fn arena_bounds(id: &str) -> Option<(f32, f32)> {
@@ -53,7 +58,14 @@ pub enum ToServer {
         me: (String, String),
         #[serde(default)]
         wear: [u8; 8],
+        /// the beer they drink (the game's `scene::BEERS`)
+        #[serde(default)]
+        beer: u8,
+        /// their ball (the game's `scene::BALLS`)
+        #[serde(default)]
+        ball: u8,
     },
+    /// `watch`: as a spectator (`SPECTATOR`), also into a match that's on or a room that's full.
     Join {
         v: u32,
         code: String,
@@ -62,25 +74,65 @@ pub enum ToServer {
         me: (String, String),
         #[serde(default)]
         wear: [u8; 8],
+        #[serde(default)]
+        beer: u8,
+        #[serde(default)]
+        ball: u8,
+        #[serde(default)]
+        watch: bool,
     },
     /// Back after a lost connection: take the same seat again.
     Resume { v: u32, code: String, token: String },
     List,
     Open { open: bool },
     /// `stake`: the bet, in coins each (one of `STAKES`; 0 for none).
+    /// `bet`: what kind of bet (`BET_*`).
     Config {
         arena: String,
         diff: u8,
         #[serde(default)]
         stake: u32,
+        #[serde(default)]
+        bet: u8,
+        /// a tournament (`TOURNEY_SIZES`: this many teams; 0: an ordinary match)
+        #[serde(default)]
+        tourney: u8,
     },
+    /// Find me a match (`FromServer::Queued` while it looks): with whoever else is looking, a room made for
+    /// the lot (2 to `MM_MAX` people, a random arena), the match starting by itself.
+    Queue {
+        v: u32,
+        name: String,
+        look: [u8; 7],
+        me: (String, String),
+        #[serde(default)]
+        wear: [u8; 8],
+        #[serde(default)]
+        beer: u8,
+        #[serde(default)]
+        ball: u8,
+    },
+    /// Stop looking.
+    Unqueue,
+    /// In a tournament's lobby: join this team of people (`TOURNEY_SQUADS`).
+    Squad { squad: u8 },
+    /// A player says yes (or no) to the bet on the table: a match with a bet only starts once every player has.
+    BetAgree { yes: bool },
+    /// Back a team with coins (one of `SIDE_STAKES`; 0 takes it back), players and spectators alike, in the
+    /// lobby. Taken at kickoff; those who backed the winner share the whole pool by what they put in.
+    SideBet { team: u8, coins: u32 },
     Team { team: u8 },
     Start,
     /// Something done in the match; `n` counts up and comes back as the snapshot's `a`.
     Input { n: u32, i: Input },
     Qm { i: u8 },
+    /// A typed message to everyone in the room, in the lobby or during the match (`ROOM_CHAT` chars at most).
+    Chat { text: String },
     /// An animation for everyone to see. Nothing in the match changes.
     Emote { i: u8 },
+    /// Where the thrower has the ball while aiming (world, metres): passed on so the others see their arm
+    /// move with it. Nothing in the match changes; the throw itself is an `Input`.
+    Aim { p: [f32; 3] },
     Leave,
     /// Once a second: `c` is echoed for the round trip, `r` is the last one measured, `s`/`d` say
     /// which snapshot was last applied and what the state looked like after it.
@@ -104,8 +156,13 @@ pub enum ToServer {
     /// `data` is the game's own; the server only stores it. `rev` counts up with every change.
     SProgress { rev: u64, data: String },
     SName { name: String },
-    /// What you're up to, for your friends: see `STATUS_*`.
-    SStatus { status: u8 },
+    /// What you're up to, for your friends: see `STATUS_*`; and the room you're in (empty: none), so a
+    /// friend can join or watch.
+    SStatus {
+        status: u8,
+        #[serde(default)]
+        room: String,
+    },
     /// Send a request, or accept one by sending one back.
     FriendAdd { code: String },
     /// Decline a request, take one back, or end a friendship.
@@ -123,6 +180,17 @@ pub enum ToServer {
     /// A bug report, from anyone, logged in or not: what they wrote, and what the game adds about itself
     /// (build, platform, screen, its last log lines). The answer is `BugSaved`.
     Bug { v: u32, text: String, info: String },
+    /// Coins for playing on your own (`EARN_*`, `a` as each says): the server pays by the kind, at most
+    /// `OFFLINE_COINS_DAY` a day and not too often (it can't see these matches; the cap keeps it fair).
+    Earn { kind: u8, a: u32 },
+    /// A finished drill (`Drill::idx`) and its result (the throwing drill's points, the others' seconds):
+    /// the server keeps each account's best for the drill leaderboards (`BOARD_DRILLS`).
+    Drill { kind: u8, v: f32 },
+    /// Your profile picture: a square PNG of at most `PIC_PX` pixels, base64 (`b64_encode`); empty takes it
+    /// down. Logged in only. The answer is `Pic` (yours, its new revision).
+    Pic { png: String },
+    /// Someone's profile picture (when a `Friend` or `BoardRow` names a revision you haven't got): `Pic`.
+    PicGet { code: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -149,6 +217,12 @@ pub enum FromServer {
         /// the bet, in coins each (0: none)
         #[serde(default)]
         stake: u32,
+        /// the lobby's tournament setting (`Config.tourney`)
+        #[serde(default)]
+        tourney: u8,
+        /// matchmaking made this room: its matches start by themselves
+        #[serde(default)]
+        mm: bool,
     },
     /// `a`: the last input of yours this snapshot includes.
     Snap { a: u32, s: Box<Snap> },
@@ -156,10 +230,21 @@ pub enum FromServer {
     Status { l: Vec<(u32, u16, u8)> },
     /// Something that went wrong or changed, in words, for right now.
     Notice { title: String, sub: String },
+    /// Looking for a match: how many are looking (you too), and how long you have been (seconds).
+    Queued { n: u32, wait: u32 },
+    /// The room's tournament (`Config.tourney`), whenever it moves on: see `Tourney`.
+    Tourney { tourney: Tourney },
     /// An input the server turned down.
     Reject { n: u32, why: String },
     Qm { i: u8, from: u32 },
+    /// The bets on the table: the match bet (`kind`, `stake` each, who's agreed) and the side bets
+    /// (seat, team, coins). Sent whenever any of it changes.
+    Bets { kind: u8, stake: u32, agreed: Vec<u32>, sides: Vec<(u32, u8, u32)> },
+    /// Someone in the room said something (`ToServer::Chat`), passed on to everyone else.
+    Chat { text: String, from: u32 },
     Emote { i: u8, from: u32 },
+    /// The thrower's ball while they aim (`ToServer::Aim`), passed on to everyone else.
+    Aim { p: [f32; 3], from: u32 },
     Rooms { rooms: Vec<RoomInfo> },
     Pong { c: f64 },
     Err { msg: String, fatal: bool },
@@ -193,10 +278,14 @@ pub enum FromServer {
     /// Your coins and what you've bought, after logging in and whenever it changes. `gain` is how much
     /// that change was and `why` says what for (nothing to say: 0 and empty).
     Wallet { coins: u32, owned: Vec<u8>, gain: i64, why: String },
+    /// Your rating after a rated match, and how much it moved.
+    Rating { mmr: i32, delta: i32 },
     /// The top of the leaderboard, and where you are on it (None: not on it yet).
     Board { by: u8, rows: Vec<BoardRow>, me: Option<BoardRow> },
     /// Not fatal, for the friends screen.
     SocialErr { msg: String },
+    /// Someone's profile picture (`ToServer::Pic`), base64 PNG; `rev` 0 and empty: none.
+    Pic { code: String, rev: u32, png: String },
 }
 
 /// A notification for someone. `id` counts up per account, so a phone shows each one once.
@@ -217,6 +306,8 @@ pub struct Note {
 }
 pub const NOTE_INVITE: u8 = 0;
 pub const NOTE_MSG: u8 = 1;
+/// News from the FlunkCie (`NEWS_PATH`): `name` is the title, `text` the message, `from` empty.
+pub const NOTE_NEWS: u8 = 2;
 /// How long an invite stays good (an invite to someone who's offline is only seen later).
 pub const INVITE_KEEP: u64 = 30 * 60;
 /// The phone's background check, a plain HTTP POST to `NOTES_PATH` (the game's sockets are closed then):
@@ -234,6 +325,22 @@ pub struct NotesResp {
     pub build: u32,
 }
 pub const NOTES_PATH: &str = "/api/notes";
+/// News for everyone, or one account: a plain HTTP POST of a `NewsReq` to the server, with the key the
+/// server was started with (`FLUNKI_NEWS_KEY`; without one, nobody can). Each account gets it as a
+/// `NOTE_NEWS` notification. The answer: `{"sent": <accounts>}`.
+pub const NEWS_PATH: &str = "/api/news";
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NewsReq {
+    pub key: String,
+    pub title: String,
+    pub text: String,
+    /// a friend code or username; empty: everyone
+    #[serde(default)]
+    pub to: String,
+}
+/// The longest news: title, text.
+pub const NEWS_TITLE: usize = 60;
+pub const NEWS_TEXT: usize = 400;
 /// The longest bug report: what the player wrote, and what the game adds (they share one message).
 pub const BUG_TEXT: usize = 1000;
 pub const BUG_INFO: usize = 5000;
@@ -249,24 +356,302 @@ pub fn http_url(ws: &str) -> String {
     }
 }
 
+// ---------- tournaments and matchmaking ----------
+/// How many teams a tournament can have.
+pub const TOURNEY_SIZES: [u8; 3] = [4, 8, 16];
+/// A knock-out tournament: `names[i]` is entrant i; `order` the bracket as it started (pairs play);
+/// `alive` the ones still in, in bracket order; `round` counts from 0; `results` every match so far (a, b,
+/// winner); `playing` the match on now; `humans[k]`: tournament team k's entrant (online the room's
+/// squads, offline you are 0). `champion` once it's won.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Tourney {
+    pub size: u8,
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub order: Vec<u8>,
+    pub alive: Vec<u8>,
+    pub round: u8,
+    pub results: Vec<(u8, u8, u8)>,
+    pub playing: Option<(u8, u8)>,
+    pub humans: Vec<Option<u8>>,
+    pub champion: Option<u8>,
+    /// the arena of each match, picked at random
+    pub arena: String,
+}
+/// The other teams in a tournament.
+pub const TOURNEY_NAMES: [&str; 18] = [
+    "Kronkorken FC", "De Dorstige Duiven", "Bierbrouwers", "Pils & Passie", "De Schuimkoppen", "Vondelvrienden",
+    "Flunk Royale", "De Kratjeskoningen", "Hop Hop Hoera", "Natte Neuzen", "De Doordrinkers", "Statiegeld FC",
+    "Gouden Gerstenat", "De Bodemloze Bekers", "Krat & Kater", "Tapkraan United", "De Laatste Slok", "Speciaalbier SV",
+];
+/// An online tournament's lobby: how many teams of people it can have (`Member.squad`), and how many
+/// people in all.
+pub const TOURNEY_SQUADS: usize = 8;
+pub const TOURNEY_PEOPLE: usize = 24;
+impl Tourney {
+    /// A new one: `size` entrants, the human ones first (spread out over the bracket, so they meet as late
+    /// as can be), the others named from `TOURNEY_NAMES`.
+    pub fn new(size: u8, humans: &[String], seed: u64) -> Tourney {
+        let size = if TOURNEY_SIZES.contains(&size) { size } else { 4 };
+        let nh = humans.len().min(size as usize);
+        let mut h = seed | 1;
+        let mut rnd = move |n: usize| {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            (h % n.max(1) as u64) as usize
+        };
+        let mut pool: Vec<&str> = TOURNEY_NAMES.to_vec();
+        let mut names: Vec<String> = humans.iter().take(nh).cloned().collect();
+        while names.len() < size as usize {
+            let k = rnd(pool.len());
+            names.push(pool.remove(k).to_string());
+        }
+        // where the people go: evenly over the bracket, by the bracket's own spreading order (1 and 2 in
+        // different halves, 3 and 4 in the other quarters…)
+        let spread = spread_slots(size as usize);
+        let mut alive = vec![u8::MAX; size as usize];
+        for (k, slot) in spread.iter().take(nh).enumerate() {
+            alive[*slot] = k as u8;
+        }
+        let mut others: Vec<u8> = (nh as u8..size).collect();
+        for i in (1..others.len()).rev() {
+            others.swap(i, rnd(i + 1));
+        }
+        let mut it = others.into_iter();
+        for a in alive.iter_mut().filter(|a| **a == u8::MAX) {
+            *a = it.next().unwrap_or(0);
+        }
+        let humans = (0..nh as u8).map(Some).collect();
+        Tourney { size, names, order: alive.clone(), alive, round: 0, results: Vec::new(), playing: None, humans, champion: None, arena: String::new() }
+    }
+    /// Every round's matches so far, from the first: (a, b, the winner once it's played).
+    pub fn tree(&self) -> Vec<Vec<(u8, u8, Option<u8>)>> {
+        let mut out = Vec::new();
+        let mut field: Vec<u8> = if self.order.is_empty() { self.alive.clone() } else { self.order.clone() };
+        while field.len() >= 2 {
+            let round: Vec<(u8, u8, Option<u8>)> = field.chunks(2).filter(|p| p.len() == 2).map(|p| (p[0], p[1], self.results.iter().find(|r| (r.0, r.1) == (p[0], p[1])).map(|r| r.2))).collect();
+            let next: Vec<u8> = round.iter().filter_map(|m| m.2).collect();
+            let done = next.len() == round.len();
+            out.push(round);
+            if !done {
+                break;
+            }
+            field = next;
+        }
+        out
+    }
+    /// The rounds there are (2 for 4 teams, 4 for 16), and what this one's called.
+    pub fn rounds(&self) -> u8 {
+        (self.size as f32).log2().round() as u8
+    }
+    pub fn round_name(&self) -> &'static str {
+        match self.rounds().saturating_sub(self.round) {
+            1 => "Final",
+            2 => "Semi-finals",
+            3 => "Quarter-finals",
+            _ => "Round of 16",
+        }
+    }
+    /// This round's matches still to be played (pairs of `alive` without a result in this round).
+    pub fn pending(&self) -> Vec<(u8, u8)> {
+        self.alive.chunks(2).filter(|p| p.len() == 2).map(|p| (p[0], p[1])).filter(|(a, b)| !self.done_this_round(*a, *b)).collect()
+    }
+    fn done_this_round(&self, a: u8, b: u8) -> bool {
+        let skip = self.results.len() - self.played_this_round();
+        self.results[skip..].iter().any(|r| (r.0, r.1) == (a, b))
+    }
+    fn played_this_round(&self) -> usize {
+        // results are kept in order: the last ones belong to this round
+        let mut n = 0;
+        for r in self.results.iter().rev() {
+            if self.alive.contains(&r.0) && self.alive.contains(&r.1) {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        n
+    }
+    /// Is `e` one of the room's own (people, not the computer)?
+    pub fn human(&self, e: u8) -> bool {
+        self.humans.contains(&Some(e))
+    }
+    /// A match is over: `winner` goes on. Once every match of the round is in, the next round.
+    pub fn record(&mut self, a: u8, b: u8, winner: u8) {
+        self.results.push((a, b, winner));
+        if self.playing == Some((a, b)) {
+            self.playing = None;
+        }
+        if self.pending().is_empty() {
+            let won: Vec<u8> = self.alive.chunks(2).filter_map(|p| self.results.iter().rev().find(|r| (r.0, r.1) == (p[0], p.get(1).copied().unwrap_or(p[0]))).map(|r| r.2)).collect();
+            self.alive = won;
+            if self.alive.len() <= 1 {
+                self.champion = self.alive.first().copied();
+            } else {
+                self.round += 1;
+            }
+        }
+    }
+    /// How many matches entrant `e` has won.
+    pub fn wins(&self, e: u8) -> u32 {
+        self.results.iter().filter(|r| r.2 == e).count() as u32
+    }
+    /// Is `e` still in it?
+    pub fn alive(&self, e: u8) -> bool {
+        self.champion.map_or(self.alive.contains(&e), |c| c == e)
+    }
+}
+/// The bracket's seeding order for `n` slots (a power of two): slot of the 1st, 2nd, 3rd… so that each
+/// next one lands as far from the others as it can (1 and 2 in different halves, and so on).
+fn spread_slots(n: usize) -> Vec<usize> {
+    let mut seeds = vec![0usize];
+    while seeds.len() < n {
+        let m = seeds.len() * 2;
+        seeds = seeds.iter().flat_map(|&s| [s, m - 1 - s]).collect();
+    }
+    // seeds[slot] = seed: invert, so the k-th seed's slot comes k-th
+    let mut slot = vec![0; n];
+    for (i, s) in seeds.iter().enumerate() {
+        slot[*s] = i;
+    }
+    slot
+}
+/// Matchmaking: the most people in a match it makes, and how long it waits for more once two are looking.
+pub const MM_MAX: usize = 6;
+pub const MM_WAIT: f32 = 12.0;
+/// A matched room's lobby: this long to see who's in, then the match starts by itself.
+pub const MM_START: f32 = 6.0;
+/// An arena at random (matchmaking, tournaments).
+pub fn random_arena(seed: u64) -> &'static str {
+    ARENAS[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 33) as usize % ARENAS.len()]
+}
+
 // ---------- coins and the leaderboard ----------
 /// Every account starts with this much, and gets the daily bonus the first time it's on each day (UTC).
 pub const START_COINS: u32 = 100;
 pub const DAILY_COINS: u32 = 25;
 /// A finished online match, against people: win or lose. Against only the computer: a win.
-pub const WIN_COINS: u32 = 20;
-pub const LOSS_COINS: u32 = 5;
-pub const CPU_WIN_COINS: u32 = 5;
-/// The most coins matches earn an account in a day (bets aside).
-pub const MATCH_COINS_DAY: u32 = 200;
+pub const WIN_COINS: u32 = 35;
+pub const LOSS_COINS: u32 = 12;
+pub const CPU_WIN_COINS: u32 = 15;
+/// The first match won each day (online or on your own) pays this on top.
+pub const FIRST_WIN_COINS: u32 = 50;
+/// The most coins online matches earn an account in a day (bets and tournaments aside).
+pub const MATCH_COINS_DAY: u32 = 600;
+/// Playing on your own (`ToServer::Earn`): what each kind pays, and the most it all pays in a day.
+pub const EARN_CPU_WIN: u8 = 0;
+pub const EARN_CPU_LOSS: u8 = 1;
+pub const EARN_DRILL: u8 = 2;
+pub const EARN_TOURNEY: u8 = 3;
+pub const OFFLINE_COINS_DAY: u32 = 400;
+/// A win against the computer, by its difficulty (`a`); a loss pays a little, more against a harder one.
+pub const CPU_WIN_PAY: [u32; 3] = [10, 18, 28];
+pub const CPU_LOSS_PAY: [u32; 3] = [2, 4, 7];
+/// How much more (or less) beating a stronger (weaker) computer is worth: by its difficulty.
+pub const SKILL_MULT: [f32; 3] = [0.6, 1.0, 1.5];
+pub fn skill_pay(base: u32, diff: u8) -> u32 {
+    (base as f32 * SKILL_MULT[(diff as usize).min(2)]).round() as u32
+}
+/// Online against people: a win (or a loss) is worth more against a higher rating, less against a lower:
+/// `them` and `mine` are the teams' average ratings.
+pub fn rating_pay(base: u32, them: f32, mine: f32) -> u32 {
+    (base as f32 * (1.0 + (them - mine) / 400.0).clamp(0.5, 2.0)).round() as u32
+}
+/// A drill: done, or a new record (`a` = 1).
+pub const DRILL_PAY: [u32; 2] = [5, 15];
+/// A tournament: each match won, and winning it all by its size (4, 8, 16 teams), times `SKILL_MULT` for
+/// the computer's difficulty. Online the server pays these (twice over) itself; on your own `a` is matches
+/// won (low byte), the size (next byte), +65536 when champion, and the difficulty × 131072.
+pub const TOURNEY_WIN_PAY: u32 = 25;
+pub fn tourney_champion_pay(size: u8) -> u32 {
+    match size {
+        16 => 400,
+        8 => 200,
+        _ => 100,
+    }
+}
+/// What a `ToServer::Earn` is worth (before the day's cap), and why, for the banner.
+pub fn earn_pay(kind: u8, a: u32) -> (u32, &'static str) {
+    match kind {
+        EARN_CPU_WIN => (CPU_WIN_PAY[(a as usize).min(2)], "You beat the computer"),
+        EARN_CPU_LOSS => (CPU_LOSS_PAY[(a as usize).min(2)], "For playing"),
+        EARN_DRILL => (DRILL_PAY[(a as usize).min(1)], if a > 0 { "New record!" } else { "Training" }),
+        EARN_TOURNEY => {
+            let wins = (a & 0xff).min(4);
+            let champ = a & 0x10000 != 0;
+            let size = ((a >> 8) & 0xff) as u8;
+            let diff = ((a >> 17) & 3) as u8;
+            (skill_pay(wins * TOURNEY_WIN_PAY + if champ { tourney_champion_pay(size) } else { 0 }, diff), if champ { "Tournament champions!" } else { "Tournament" })
+        }
+        _ => (0, ""),
+    }
+}
 /// What the host of a room can bet: each player puts this many coins in, the winners share the pot.
 pub const STAKES: [u32; 6] = [0, 10, 25, 50, 100, 250];
+/// The kinds of match bet: the winning team's players share the pot; the one with the most hits takes it
+/// all (ties share); the team that hits first takes it.
+pub const BET_TEAM: u8 = 0;
+pub const BET_TOP: u8 = 1;
+pub const BET_FIRST: u8 = 2;
+pub const BET_KINDS: [(u8, &str, &str); 3] = [(BET_TEAM, "Winners share", "The winning team splits the pot"), (BET_TOP, "Top hitter", "Most hits takes it all"), (BET_FIRST, "First hit", "The first team to hit takes it")];
+/// What a side bet can be.
+pub const SIDE_STAKES: [u32; 5] = [0, 10, 25, 50, 100];
+/// What a side bet on `team` pays back per coin, as it stands: the whole pool over what backs that team.
+pub fn side_odds(sides: &[(u32, u8, u32)], team: u8) -> Option<f32> {
+    let total: u32 = sides.iter().map(|s| s.2).sum();
+    let on: u32 = sides.iter().filter(|s| s.1 == team).map(|s| s.2).sum();
+    (on > 0).then(|| total as f32 / on as f32)
+}
 /// The shop: (hat, price). Hats in here are bought, never unlocked by level.
 pub const SHOP: [(u8, u32); 5] = [(6, 150), (7, 250), (8, 400), (9, 600), (10, 1000)];
-/// What something in the shop costs without a discount (`None`: not for sale; clothes that cost nothing
-/// everyone has). Costumes (`BUNDLE0` up) depend on what you have: see `bundle_price`.
+/// Balls for sale: item `BALL_ITEM0 + k` is the game's `scene::BALLS[k]`, at this price (0: everyone's).
+pub const BALL_ITEM0: u8 = 150;
+pub const BALL_PRICES: [u32; 8] = [0, 150, 250, 500, 300, 1200, 200, 800];
+/// Beers for sale: item `BEER_ITEM0 + k` is the game's `scene::BEERS[k]`, at this price (0: everyone's).
+pub const BEER_ITEM0: u8 = 170;
+pub const BEER_PRICES: [u32; 12] = [0, 100, 150, 120, 200, 100, 120, 150, 150, 600, 80, 250];
+/// A ball's or a beer's item number, and back: (ball?, which).
+pub fn ball_item(k: u8) -> u8 {
+    BALL_ITEM0 + k
+}
+pub fn beer_item(k: u8) -> u8 {
+    BEER_ITEM0 + k
+}
+pub fn ball_or_beer(item: u8) -> Option<(bool, u8)> {
+    let k = item.wrapping_sub(BALL_ITEM0);
+    let j = item.wrapping_sub(BEER_ITEM0);
+    if (k as usize) < BALL_PRICES.len() {
+        Some((true, k))
+    } else if (j as usize) < BEER_PRICES.len() {
+        Some((false, j))
+    } else {
+        None
+    }
+}
+/// What a ball or a beer costs (0: everyone has it).
+pub fn ball_beer_price(item: u8) -> Option<u32> {
+    ball_or_beer(item).map(|(ball, k)| if ball { BALL_PRICES[k as usize] } else { BEER_PRICES[k as usize] })
+}
+/// What something in the shop costs without a discount (`None`: not for sale; clothes, balls and beers that
+/// cost nothing everyone has). Costumes (`BUNDLE0` up) depend on what you have: see `bundle_price`.
 pub fn price_of(item: u8) -> Option<u32> {
-    SHOP.iter().find(|s| s.0 == item).map(|s| s.1).or_else(|| clothes(item).map(|c| c.price).filter(|p| *p > 0))
+    SHOP.iter()
+        .find(|s| s.0 == item)
+        .map(|s| s.1)
+        .or_else(|| clothes(item).map(|c| c.price).filter(|p| *p > 0))
+        .or_else(|| ball_beer_price(item).filter(|p| *p > 0))
+}
+/// Everything with a price of its own (not costumes): (item, rarity), for the featured items and flash deals.
+fn for_sale() -> Vec<(u8, u8)> {
+    let bb = (0..BALL_PRICES.len() as u8).map(ball_item).chain((0..BEER_PRICES.len() as u8).map(beer_item));
+    CLOTHES
+        .iter()
+        .filter(|c| c.price > 0)
+        .map(|c| (c.id, c.rarity))
+        .chain(SHOP.iter().map(|&(h, p)| (h, hat_rarity(p))))
+        .chain(bb.filter_map(|i| ball_beer_price(i).filter(|p| *p > 0).map(|p| (i, hat_rarity(p)))))
+        .collect()
 }
 /// What something costs today (`day`: days since 1970, UTC): the day's featured items are `FEATURED_OFF` %
 /// cheaper.
@@ -274,6 +659,25 @@ pub fn price_on(item: u8, day: u64) -> Option<u32> {
     let p = price_of(item)?;
     let (big, small) = featured(day);
     Some(if big.contains(&item) || small.contains(&item) { p * (100 - FEATURED_OFF) / 100 } else { p })
+}
+/// Flash deals: every `FLASH_SECS` a new one, `FLASH_OFF` % off, the same for everyone.
+pub const FLASH_SECS: u64 = 3 * 3600;
+pub const FLASH_OFF: u32 = 40;
+/// The flash deal of the window `secs` (seconds since 1970, UTC) is in: never one of the day's featured.
+pub fn flash(secs: u64) -> u8 {
+    let w = secs / FLASH_SECS;
+    let (big, small) = featured(secs / 86400);
+    let all: Vec<u8> = for_sale().into_iter().map(|x| x.0).filter(|i| price_of(*i).unwrap_or(0) >= 100 && !big.contains(i) && !small.contains(i)).collect();
+    let h = (w.wrapping_mul(0x9e3779b97f4a7c15) ^ 0x5bd1e995) >> 17;
+    all.get(h as usize % all.len().max(1)).copied().unwrap_or(SHOP[0].0)
+}
+/// What something costs right now: the flash deal, the day's featured discount, or its price.
+pub fn price_at(item: u8, secs: u64) -> Option<u32> {
+    let p = price_of(item)?;
+    if flash(secs) == item {
+        return Some(p * (100 - FLASH_OFF) / 100);
+    }
+    price_on(item, secs / 86400)
 }
 pub const FEATURED_OFF: u32 = 20;
 /// A costume costs this much less than its pieces (those you don't have yet).
@@ -298,7 +702,7 @@ pub fn featured(day: u64) -> ([u8; 2], [u8; 6]) {
         h ^= h << 17;
         (h % n.max(1) as u64) as usize
     };
-    let all: Vec<(u8, u8)> = CLOTHES.iter().filter(|c| c.price > 0).map(|c| (c.id, c.rarity)).chain(SHOP.iter().map(|&(h, p)| (h, hat_rarity(p)))).collect();
+    let all = for_sale();
     let mut taken: Vec<u8> = Vec::new();
     let mut pick = |good: &dyn Fn(u8) -> bool, out: &mut [u8]| {
         let pool: Vec<u8> = all.iter().filter(|(_, r)| good(*r)).map(|(i, _)| *i).collect();
@@ -502,6 +906,20 @@ pub const BOARD_COINS: u8 = 2;
 pub const BOARD_HITS: u8 = 3;
 pub const BOARD_ACCURACY: u8 = 4;
 pub const BOARDS: [(u8, &str); 5] = [(BOARD_RATING, "MMR"), (BOARD_WINS, "Wins"), (BOARD_COINS, "Coins"), (BOARD_HITS, "Hits"), (BOARD_ACCURACY, "Hit %")];
+/// The drills' leaderboards: everyone's best, `BOARD_DRILL + Drill::idx` (throwing: most points; drinking
+/// and running: fastest).
+pub const BOARD_DRILL: u8 = 5;
+pub const BOARD_DRILLS: [(u8, &str); 3] = [(BOARD_DRILL, "Throwing"), (BOARD_DRILL + 1, "Drinking"), (BOARD_DRILL + 2, "Running")];
+/// Could a drill's result be real? Throwing: up to `DRILL_MAX_PTS`; drinking and running take some seconds.
+pub fn drill_ok(kind: u8, v: f32) -> bool {
+    v.is_finite()
+        && match kind {
+            0 => v > 0.0 && v <= crate::game::DRILL_MAX_PTS + 0.5,
+            1 => (1.0..600.0).contains(&v),
+            2 => (3.0..900.0).contains(&v),
+            _ => false,
+        }
+}
 pub const ACCURACY_MIN: u32 = 30;
 pub const BOARD_TOP: usize = 50;
 /// Everyone's rating before their first match against people.
@@ -518,6 +936,52 @@ pub struct BoardRow {
     pub hits: u32,
     pub throws: u32,
     pub coins: u32,
+    /// on a drill's board: their best
+    #[serde(default)]
+    pub drill: f32,
+    /// their profile picture's revision (0: none)
+    #[serde(default)]
+    pub pic: u32,
+}
+
+/// A profile picture's size: square, at most this many pixels a side, and its base64 at most `PIC_MAX` long.
+pub const PIC_PX: u32 = 96;
+pub const PIC_MAX: usize = 60_000;
+/// Is this (base64) a PNG profile picture that fits?
+pub fn pic_ok(b64: &str) -> bool {
+    if b64.len() > PIC_MAX {
+        return false;
+    }
+    let Some(b) = b64_decode(b64) else { return false };
+    let be = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    b.len() > 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") && &b[12..16] == b"IHDR" && (1..=PIC_PX).contains(&be(16)) && (1..=PIC_PX).contains(&be(20))
+}
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub fn b64_encode(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            s.push(if k <= c.len() { B64[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for &ch in s {
+        let v = B64.iter().position(|&x| x == ch)? as u32;
+        acc = acc << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 pub const STATUS_FREE: u8 = 0;
@@ -525,6 +989,20 @@ pub const STATUS_LOBBY: u8 = 1;
 pub const STATUS_MATCH: u8 = 2;
 pub const CODE_LEN: usize = 8;
 pub const MAX_CHAT: usize = 300;
+/// The longest typed message in a room: it has to fit in a speech bubble.
+pub const ROOM_CHAT: usize = 120;
+/// A room's chat as the server passes it on: no control characters, spaces squeezed, at most `ROOM_CHAT`
+/// chars. Empty: nothing to send.
+pub fn clean_chat(text: &str) -> String {
+    let mut out = String::new();
+    for w in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(w.chars().filter(|c| !c.is_control()));
+    }
+    out.chars().take(ROOM_CHAT).collect()
+}
 /// The longest `SProgress` the server keeps.
 pub const MAX_PROGRESS: usize = 96 * 1024;
 pub const USER_MIN: usize = 3;
@@ -552,6 +1030,12 @@ pub struct Friend {
     pub online: bool,
     pub status: u8,
     pub unread: u32,
+    /// the room they're in (in a lobby or a match), to join or watch; empty when none
+    #[serde(default)]
+    pub room: String,
+    /// their profile picture's revision (0: none; `ToServer::PicGet` fetches it)
+    #[serde(default)]
+    pub pic: u32,
 }
 
 /// Your record with one friend, seen from your side. Hits and throws are the two of you, not your teams.
@@ -602,7 +1086,11 @@ pub const CONN_AWAY: u8 = 2;
 pub struct RoomInfo {
     pub code: String,
     pub name: String,
+    /// players (not those watching)
     pub n: usize,
+    /// a match is on, or it's full: it can only be watched
+    #[serde(default)]
+    pub playing: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -614,6 +1102,15 @@ pub struct Member {
     /// body, build, hair and clothes (see the game's `body::Wear`)
     #[serde(default)]
     pub wear: [u8; 8],
+    /// the beer they drink: how their bottles look (the game's `scene::BEERS`)
+    #[serde(default)]
+    pub beer: u8,
+    /// the ball they throw (the game's `scene::BALLS`)
+    #[serde(default)]
+    pub ball: u8,
+    /// in a tournament's lobby: the team of people they're in (`TOURNEY_SQUADS`)
+    #[serde(default)]
+    pub squad: u8,
     /// connection gone; their seat is kept for them
     pub away: bool,
 }
@@ -637,13 +1134,18 @@ pub fn owned(ms: &[Member], t: usize, id: u32) -> Who {
     [0, 1, 2].map(|i| owner_of(ms, t, i).map_or(false, |m| m.id == id))
 }
 pub const TEAM_MAX: usize = 3;
+/// The "team" of those who only watch: on neither side, they play no one, and the match never waits
+/// for them. `Team { team: SPECTATOR }` sits out, a team number sits back in (in the lobby).
+pub const SPECTATOR: u8 = 2;
+/// How many may watch a room besides the players.
+pub const MAX_WATCHERS: usize = 12;
 /// Set a game's sides from the roster. `me` is None on the server, which is on nobody's side.
 pub fn set_sides(g: &mut Game, ms: &[Member], me: Option<u32>) {
     g.mode = Mode::Online;
     for t in 0..2 {
         g.humans[t] = ms.iter().filter(|m| m.team as usize == t && !m.away).count() as u8;
     }
-    g.my_team = me.and_then(|id| ms.iter().find(|m| m.id == id)).map(|m| m.team as usize);
+    g.my_team = me.and_then(|id| ms.iter().find(|m| m.id == id)).filter(|m| m.team < SPECTATOR).map(|m| m.team as usize);
     for t in 0..2 {
         for i in 0..3 {
             g.my_players[t][i] = me.is_some() && owner_of(ms, t, i).map(|m| m.id) == me;
@@ -689,6 +1191,8 @@ pub struct Snap {
     pub rh: bool, // …in the referee's hand
     pub tb: i8,   // who threw the ball in the air: team * 3 + player (below 0: nobody)
     pub dg: u32, // digest of the state, see `Game::digest`
+    #[serde(default)]
+    pub ko: f32, // the kick-off still to go (seconds, `Game::kickoff`): nobody throws yet
     pub ev: Vec<(u32, Ev)>,
     pub sx: Vec<(u32, Sfx)>,
 }
@@ -775,6 +1279,14 @@ pub struct Pred {
     /// sounds already played for a prediction, not to be played again when the server's come in
     pub skip_step: u32,
     pub skip_throw: u32,
+    pub skip_bounce: u32,
+    pub skip_touch: u32,
+    pub skip_bottle: u32,
+    /// the ball on screen minus the ball it's flying towards: a snapshot's correction, fading away
+    pub ball_err: Vec3,
+    /// the bottle tipping on this screen ahead of the server's: (how long, how long to wait for the
+    /// server to agree, our own throw)
+    pub bottle: Option<(f32, f32, bool)>,
     pub last_ev: u32,
     pub last_sx: u32,
     pub last_q: u32,
@@ -784,41 +1296,6 @@ pub struct Pred {
     pub skipped_snaps: u32,
     pub digest: u32,
     pub snap_age: f32,
-}
-
-/// One step of the ball's flight, the same as `Game::step_ball` without anything to hit.
-fn fly(p: &mut Vec3, v: &mut Vec3, curve: f32, h: f32) {
-    if p.y > BR + 0.004 {
-        let sp = v.length();
-        v.x -= KD * sp * v.x * h;
-        v.y -= (G + KD * sp * v.y) * h;
-        v.z -= KD * sp * v.z * h;
-        if curve != 0.0 {
-            let hs = (v.x * v.x + v.z * v.z).sqrt().max(1e-6);
-            let (vx, vz) = (v.x, v.z);
-            v.x += CURVE_A * curve * (vz / hs) * h;
-            v.z -= CURVE_A * curve * (vx / hs) * h;
-        }
-    } else {
-        v.y -= G * h;
-    }
-    *p += *v * h;
-    if p.y < BR {
-        p.y = BR;
-        if v.y < -0.9 {
-            v.y = -v.y * 0.42;
-            v.x *= 0.72;
-            v.z *= 0.72;
-        } else {
-            v.y = 0.0;
-            let sp = (v.x * v.x + v.z * v.z).sqrt();
-            if sp > 0.0 {
-                let ns = (sp - (1.5 + 0.9 * sp) * h).max(0.0);
-                v.x *= ns / sp;
-                v.z *= ns / sp;
-            }
-        }
-    }
 }
 
 impl Game {
@@ -895,6 +1372,7 @@ impl Game {
             rh: self.ref_hold,
             tb: self.thrown_by.map_or(-1, |(t, i)| (t * 3 + i) as i8),
             dg: self.digest(),
+            ko: self.kickoff,
             ev: log.ev.clone(),
             sx: log.sx.clone(),
         }
@@ -1027,21 +1505,14 @@ impl Game {
         }
         self.referee.anim.smoke_t = s.rs;
         // the ball on our screen is ahead of the server's while it is our own throw
-        let (mut bp, mut bv) = (vec3(s.ba[0], s.ba[1], s.ba[2]), vec3(s.ba[3], s.ba[4], s.ba[5]));
-        if s.bf && self.pred.lead > 0.0 {
-            let mut left = self.pred.lead;
-            while left > 0.0 {
-                let h = left.min(1.0 / 120.0);
-                fly(&mut bp, &mut bv, s.bc, h);
-                left -= h;
-            }
-        }
-        self.ball_target = Some((bp, bv));
+        self.ball_target = Some((vec3(s.ba[0], s.ba[1], s.ba[2]), vec3(s.ba[3], s.ba[4], s.ba[5])));
         self.holder = (s.bh >= 0).then_some(((s.bh / 3) as usize & 1, (s.bh % 3) as usize));
         self.ball_free = s.bf;
         self.ball_curve = s.bc;
         self.net_theta = s.bo[0];
-        self.tip_dir = vec3(s.bo[1], 0.0, s.bo[2]);
+        if self.pred.bottle.is_none() {
+            self.tip_dir = vec3(s.bo[1], 0.0, s.bo[2]);
+        }
         self.gaze_col = [s.gz[0], s.gz[1], s.gz[2]];
         self.gaze_op = s.gz[3];
         self.knocked = s.kn.iter().map(|v| ((v[0] as usize & 1, v[1] as usize % 3, v[2] as usize % 4), [v[3], v[4]])).collect();
@@ -1051,10 +1522,19 @@ impl Game {
         self.net_status = s.status.clone();
         self.net_pause = (s.pz >= 0.0).then_some((s.pw, s.pz));
         self.net_aim_left = s.al;
+        // the server's kick-off, a little late by the time it's here: this screen waits at least as long
+        self.kickoff = s.ko;
         self.ref_bottle = (s.rb >= 0).then_some(((s.rb / 3) as usize & 1, (s.rb % 3) as usize));
         self.ref_hold = s.rh;
         self.thrown_by = (s.tb >= 0).then_some(((s.tb / 3) as usize & 1, (s.tb % 3) as usize));
         self.pred.digest = self.digest();
+        // the ball on our screen is ahead of the server's while it is our own throw (the state has to be
+        // the snapshot's for this: what the ball may run into)
+        if s.bf && self.pred.lead > 0.0 {
+            for _ in 0..(self.pred.lead / STEP).round() as u32 {
+                self.mirror_step(STEP, false);
+            }
+        }
 
         // and now put back what we know better than this snapshot does
         if self.state == State::Aim && self.my_players[self.turn][self.teams[self.turn].idx] {
@@ -1085,8 +1565,17 @@ impl Game {
             self.ball_target = kept_target;
             self.ball_curve = kept_curve;
         }
-        if self.state != State::Flight {
+        // (and still once the hit's been judged, while the ball rolls on)
+        if !self.ball_free || matches!(self.state, State::Aim | State::CpuAim) {
             self.pred.lead = 0.0;
+        }
+        if matches!(self.state, State::Aim | State::CpuAim) && self.net_theta < 0.01 {
+            self.pred.bottle = None;
+        }
+        // the ball goes on from where it is on screen; the jump to the server's fades out
+        if let Some((bp, _)) = self.ball_target {
+            let e = self.ball - bp;
+            self.pred.ball_err = if self.ball_free && e.length() < 2.0 { e } else { Vec3::ZERO };
         }
         if self.state != State::Run {
             self.pred.skip_step = 0;
@@ -1112,6 +1601,9 @@ impl Game {
             match x {
                 Sfx::Step if self.pred.skip_step > 0 => self.pred.skip_step -= 1,
                 Sfx::Throw if self.pred.skip_throw > 0 => self.pred.skip_throw -= 1,
+                Sfx::Bounce(_) if self.pred.skip_bounce > 0 => self.pred.skip_bounce -= 1,
+                Sfx::Touch(_) if self.pred.skip_touch > 0 => self.pred.skip_touch -= 1,
+                Sfx::Bottle(i) if (i - 0.3).abs() > 1e-4 && self.pred.skip_bottle > 0 => self.pred.skip_bottle -= 1,
                 Sfx::CanHit => {
                     self.splash_at(self.ball, 14);
                     out.push(x);
@@ -1151,6 +1643,67 @@ impl Game {
         self.pred.throw_age = 0.0;
         self.pred.skip_throw += 1;
         self.pred.lead = self.pred.rtt;
+        self.pred.ball_err = Vec3::ZERO;
+        (self.pred.skip_bounce, self.pred.skip_touch, self.pred.skip_bottle) = (0, 0, 0);
+        self.phys_acc = 0.0;
+    }
+
+    /// Mirror: the ball flying on between snapshots, and a bottle it hit tipping, in the game's own steps.
+    fn mirror_physics(&mut self, dt: f32, on: bool) {
+        self.phys_acc = (self.phys_acc + dt).min(0.1);
+        while self.phys_acc >= STEP {
+            self.phys_acc -= STEP;
+            if self.ball_free && (on || self.pred.snap_age < 0.5) {
+                self.mirror_step(STEP, self.pred.lead > 0.0);
+            }
+            if let Some((_, _, own)) = self.pred.bottle {
+                let (mut th, mut om, mut fa) = (self.theta, self.omega, self.bottle_falling);
+                if let Some(o) = Self::bottle_motion(&mut th, &mut om, &mut fa, STEP, self.grav) {
+                    if own {
+                        self.pred.skip_bottle += 1;
+                        self.sfx.push(Sfx::Bottle(o / 8.0));
+                    }
+                }
+                (self.theta, self.omega, self.bottle_falling) = (th, om, fa);
+            }
+        }
+    }
+
+    /// Mirror: one step of the ball it's flying towards, with the game's own physics, and what it runs
+    /// into (the bottle, a can, a wall) without judging anything: the server does. `own`: our own throw,
+    /// ahead of the server, so its sounds play now (and the server's for it are skipped).
+    fn mirror_step(&mut self, h: f32, own: bool) {
+        let Some((mut p, mut v)) = self.ball_target else { return };
+        let mut curve = self.ball_curve;
+        let mut sfx = Vec::new();
+        if let Some(imp) = Self::ball_motion(&mut p, &mut v, &mut curve, h, self.grav) {
+            sfx.push(Sfx::Bounce(imp / 4.0));
+        }
+        // the server's bottle still stands
+        if self.state == State::Flight && self.net_theta < 0.01 {
+            if let Some((omega, tip, hard)) = Self::bottle_touch(&mut p, &mut v, &mut curve) {
+                if self.pred.bottle.is_none() {
+                    (self.omega, self.theta, self.tip_dir, self.bottle_falling) = (omega, 0.0, tip, true);
+                    self.pred.bottle = Some((0.0, self.pred.lead + 0.3, own));
+                    sfx.push(Sfx::Touch(hard / 4.0));
+                }
+            }
+        }
+        let _ = self.can_touch(p, &mut v);
+        if let Some(w) = Self::wall_bounce(&mut p, &mut v, &mut curve, self.bounds) {
+            sfx.push(Sfx::Bounce(w / 3.0));
+        }
+        self.ball_target = Some((p, v));
+        self.ball_curve = curve;
+        if own {
+            for x in sfx {
+                match x {
+                    Sfx::Bounce(_) => self.pred.skip_bounce += 1,
+                    _ => self.pred.skip_touch += 1,
+                }
+                self.sfx.push(x);
+            }
+        }
     }
 
     /// Mirror: start showing a new match. Inputs keep counting up: the server's seat remembers the
@@ -1167,6 +1720,7 @@ impl Game {
     /// Mirror: move things smoothly toward the last snapshot.
     pub fn mirror_tick(&mut self, dt: f32, ref_mouth: Vec3, ref_tip: Vec3) {
         self.clock += dt;
+        self.kickoff = (self.kickoff - dt).max(0.0);
         self.game_time += dt;
         self.pred.snap_age += dt;
         self.pred.throw_age += dt;
@@ -1192,36 +1746,43 @@ impl Game {
             }
         }
         ease(&mut self.referee);
-        self.theta += (self.net_theta - self.theta) * (1.0 - (-30.0 * dt).exp());
-        self.referee.anim.look += (self.net_look - self.referee.anim.look) * (1.0 - (-18.0 * dt).exp());
-        let curve = self.ball_curve;
-        if let Some((bp, bv)) = self.ball_target.as_mut() {
-            if self.ball_free && (on || self.pred.snap_age < 0.5) {
-                // fly on between snapshots with the real physics, then settle onto the server's ball
-                let mut left = dt;
-                while left > 0.0 {
-                    let h = left.min(1.0 / 120.0);
-                    fly(bp, bv, curve, h);
-                    left -= h;
-                }
+        self.mirror_physics(dt, on);
+        // the bottle: tipping on its own once the ball on this screen has hit it (in `mirror_physics`),
+        // kept as it lands until the server's is somewhere else (stood back up, or never hit after all)
+        if let Some((age, wait, _)) = self.pred.bottle.as_mut() {
+            *age += dt;
+            let (age, wait) = (*age, *wait);
+            let wrong = self.bottle_falling && self.net_theta < 0.01;
+            let moved = !self.bottle_falling && (self.net_theta - self.theta).abs() > 0.3;
+            if age > wait && (wrong || moved) {
+                self.pred.bottle = None;
+                self.bottle_falling = false;
             }
-            let (tgt, vel) = (*bp, *bv);
+        } else {
+            self.theta += (self.net_theta - self.theta) * (1.0 - (-30.0 * dt).exp());
+        }
+        self.referee.anim.look += (self.net_look - self.referee.anim.look) * (1.0 - (-18.0 * dt).exp());
+        self.pred.ball_err *= (-12.0 * dt).exp();
+        if let Some((tgt, vel)) = self.ball_target {
             self.ball_vel = vel;
             let was = self.ball;
-            self.ball = if self.ball.distance(tgt) > 2.0 { tgt } else { self.ball.lerp(tgt, 1.0 - (-20.0 * dt).exp()) };
+            self.ball = tgt + self.pred.ball_err;
             if self.ball_free {
                 let d = self.ball - was;
                 let sp = (d.x * d.x + d.z * d.z).sqrt();
                 if sp > 1e-4 {
                     let ax = vec3(d.z, 0.0, -d.x).normalize();
-                    self.ball_rot = glam::Quat::from_axis_angle(ax, sp / BR) * self.ball_rot;
+                    self.ball_rot = glam::Quat::from_axis_angle(ax, sp / BR * Game::spin_look(self.ball.y)) * self.ball_rot;
                 }
+                self.spin_seen(vel, dt);
             }
         }
         if let Some((t, i)) = self.holder {
             if !self.ball_free {
                 self.ball = self.teams[t].players[i].hand();
             }
+        } else if self.kickoff > 0.0 {
+            self.ball_to_thrower();
         }
         if self.state == State::Flight && self.trail.last().map_or(true, |p| p.distance(self.ball) > 0.12) {
             self.trail.push(self.ball);
@@ -1263,6 +1824,63 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn base64_and_pictures() {
+        use super::*;
+        for b in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
+            assert_eq!(b64_decode(&b64_encode(b)).as_deref(), Some(b));
+        }
+        assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
+        // a 96x96 PNG's header passes, a bigger one or not a PNG doesn't
+        let head = |w: u32, h: u32| {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            b.extend(w.to_be_bytes());
+            b.extend(h.to_be_bytes());
+            b.extend([8, 6, 0, 0, 0]);
+            b64_encode(&b)
+        };
+        assert!(pic_ok(&head(96, 96)));
+        assert!(!pic_ok(&head(97, 96)));
+        assert!(!pic_ok(&b64_encode(b"GIF89a, not a png at all")));
+        assert!(!pic_ok("not base64!"));
+    }
+    /// A tournament: the people's teams meet in the final at the earliest, every round halves the field, and
+    /// there's one champion at the end, whoever wins what.
+    #[test]
+    fn tourney_spreads_the_people() {
+        let names: Vec<String> = (0..8).map(|k| format!("T{k}")).collect();
+        let t = super::Tourney::new(16, &names, 7);
+        // 8 teams of people in 16: never two of them in the same first-round match
+        for p in t.alive.chunks(2) {
+            assert!(!(p[0] < 8 && p[1] < 8), "{:?}", t.alive);
+        }
+    }
+    #[test]
+    fn tourney_runs_to_a_champion() {
+        for size in TOURNEY_SIZES {
+            for seed in 1..20u64 {
+                let mut t = super::Tourney::new(size, &["A".into(), "B".into()], seed);
+                assert_eq!(t.names.len(), size as usize);
+                let mut sorted = t.alive.clone();
+                sorted.sort();
+                assert_eq!(sorted, (0..size).collect::<Vec<_>>(), "everyone once in the bracket");
+                let (a, b) = (t.alive.iter().position(|e| *e == 0).unwrap(), t.alive.iter().position(|e| *e == 1).unwrap());
+                assert!((a < size as usize / 2) != (b < size as usize / 2), "the two halves of the bracket");
+                let mut n = 0;
+                while t.champion.is_none() {
+                    let (x, y) = t.pending()[0];
+                    t.record(x, y, if (seed + n) % 3 == 0 { y } else { x });
+                    n += 1;
+                    assert!(n < 64);
+                }
+                assert_eq!(n, size as u64 - 1, "a knock-out has one match fewer than teams");
+                let tree = t.tree();
+                assert_eq!(tree.len() as u8, t.rounds(), "every round in the tree");
+                assert_eq!(tree.last().unwrap()[0].2, t.champion, "the final's winner is the champion");
+                assert_eq!(t.round + 1, t.rounds());
+            }
+        }
+    }
     use super::*;
     use crate::game::{Foul, ThrowSpec};
 
@@ -1276,7 +1894,7 @@ mod tests {
     }
 
     fn two() -> Vec<Member> {
-        vec![Member { id: 1, name: "A".into(), team: 0, look: [0; 7], wear: [0; 8], away: false }, Member { id: 2, name: "B".into(), team: 1, look: [0; 7], wear: [0; 8], away: false }]
+        vec![Member { id: 1, name: "A".into(), team: 0, look: [0; 7], wear: [0; 8], beer: 0, ball: 0, squad: 0, away: false }, Member { id: 2, name: "B".into(), team: 1, look: [0; 7], wear: [0; 8], beer: 0, ball: 0, squad: 0, away: false }]
     }
     fn server() -> (Game, EvLog) {
         let mut g = Game::new(11);
@@ -1460,6 +2078,60 @@ mod tests {
         p.apply_snapshot(&wire(&srv.snapshot(1, 2, &log)), 0);
         assert_eq!(p.thrown_by, Some((0, 0)));
     }
+    /// The thrower's own screen, online with a round trip of `rtt`, against the same throw offline:
+    /// the furthest the ball is apart, and the bottle's angle, over the throw's first 2.5 s.
+    fn online_vs_offline(rtt: f32, aim: impl Fn(ThrowSpec) -> ThrowSpec) -> (f32, f32) {
+        let (mut srv, log) = server();
+        let (mut off, _) = server();
+        let mut m = screen(1);
+        m.pred.rtt = rtt;
+        m.apply_snapshot(&wire(&srv.snapshot(1, 1, &log)), 0);
+        let spec = aim(perfect(&srv));
+        let dt = 1.0 / 60.0;
+        let delay = (rtt / 2.0 / dt).round() as usize;
+        off.launch(0, spec);
+        m.predict_throw(spec, 1);
+        // what's on its way to the screen: (frame it arrives, snapshot, ack)
+        let mut wire_q: Vec<(usize, Snap, u32)> = Vec::new();
+        let (mut ball, mut theta) = (0.0f32, 0.0f32);
+        let mut q = 1;
+        for f in 0..150 {
+            if f == delay {
+                srv.launch(0, spec);
+            }
+            srv.tick(dt, Vec3::ZERO, Vec3::ZERO);
+            off.tick(dt, Vec3::ZERO, Vec3::ZERO);
+            if f % 3 == 0 {
+                q += 1;
+                // made at the end of frame f, there `delay` frames later: at the start of frame f + delay + 1
+                wire_q.push((f + delay + 1, wire(&srv.snapshot(1, q, &log)), if f >= delay { 1 } else { 0 }));
+            }
+            while wire_q.first().map_or(false, |w| w.0 <= f) {
+                let (_, s, a) = wire_q.remove(0);
+                m.apply_snapshot(&s, a);
+            }
+            m.tick(dt, Vec3::ZERO, Vec3::ZERO);
+            ball = ball.max(m.ball.distance(off.ball));
+            theta = theta.max((m.theta - off.theta).abs());
+        }
+        (ball, theta)
+    }
+    #[test]
+    fn a_throw_online_looks_like_one_offline() {
+        // round trips of 2, 6 and 12 frames: the screen knows its own, so its ball and bottle are where
+        // they'd be offline, give or take a few millimetres
+        for rtt in [2.0 / 60.0, 0.1, 0.2] {
+            for (what, aim) in [
+                ("hit", Box::new(|s| s) as Box<dyn Fn(ThrowSpec) -> ThrowSpec>),
+                ("miss", Box::new(|s: ThrowSpec| ThrowSpec { yaw: s.yaw + 0.12, ..s })),
+                ("long", Box::new(|s: ThrowSpec| ThrowSpec { dist: s.dist + 3.0, ..s })),
+                ("curve", Box::new(|s: ThrowSpec| ThrowSpec { yaw: s.yaw - 0.2, curve: 1.0, ..s })),
+            ] {
+                let (ball, theta) = online_vs_offline(rtt, aim);
+                assert!(ball < 0.01 && theta < 0.01, "{what} at {:.0} ms: the ball {ball:.3} m off, the bottle {theta:.3}", rtt * 1000.0);
+            }
+        }
+    }
     #[test]
     fn http_address_of_the_server() {
         assert_eq!(http_url("wss://flunkiebal.flunkcie.nl"), "https://flunkiebal.flunkcie.nl");
@@ -1468,7 +2140,7 @@ mod tests {
 
     fn crowd() -> Vec<Member> {
         // three on the first team, two on the second
-        let m = |id: u32, team: u8| Member { id, name: format!("P{id}"), team, look: [0; 7], wear: [0; 8], away: false };
+        let m = |id: u32, team: u8| Member { id, name: format!("P{id}"), team, look: [0; 7], wear: [0; 8], beer: 0, ball: 0, squad: 0, away: false };
         vec![m(1, 0), m(2, 0), m(3, 0), m(4, 1), m(5, 1)]
     }
     fn hit_by(g: &mut Game, t: usize) {

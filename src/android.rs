@@ -67,6 +67,14 @@ pub fn copy_text(t: &str) {
         Ok(())
     });
 }
+/// A web page, in the phone's browser.
+pub fn open_url(u: &str) {
+    with(|env, a| {
+        let u = JObject::from(env.new_string(u)?);
+        env.call_method(a, "openUrl", "(Ljava/lang/String;)V", &[JValue::Object(&u)])?;
+        Ok(())
+    });
+}
 /// The phone's share sheet, with this text in it.
 pub fn share(t: &str) {
     with(|env, a| {
@@ -119,7 +127,7 @@ pub fn leave() {
     });
 }
 
-/// Start typing into this field with the phone's keyboard (the game draws the field: `ui::typing_bar`).
+/// Start typing into this field with the phone's keyboard (the game draws the field: `ui::text_field`).
 pub fn text_start(field: &str, current: &str) {
     with(|env, a| {
         let (f, c) = (JObject::from(env.new_string(field)?), JObject::from(env.new_string(current)?));
@@ -134,8 +142,8 @@ pub fn text_end() {
         Ok(())
     });
 }
-/// The field being typed in: (field, text, caret in chars, end: 0 typing, 1 finished, 2 finished with enter).
-/// A finished field is reported once.
+/// The field being typed in: (field, text, caret in chars, end: 0 typing, 1 finished, 2 finished with enter,
+/// 3 a chat message sent with the keyboard, still typing). A finished field is reported once.
 pub fn text_state() -> Option<(String, String, usize, u8)> {
     let s = with(|env, a| {
         let o = env.call_method(a, "textState", "()Ljava/lang/String;", &[])?.l()?;
@@ -148,6 +156,13 @@ pub fn text_state() -> Option<(String, String, usize, u8)> {
     let sel = it.next()?.parse().unwrap_or(usize::MAX);
     let end = it.next()?.parse().unwrap_or(1);
     Some((field, it.next().unwrap_or("").to_string(), sel, end))
+}
+/// Empty the field being typed in, keeping the keyboard (a message was sent).
+pub fn text_clear() {
+    with(|env, a| {
+        env.call_method(a, "textClear", "()V", &[])?;
+        Ok(())
+    });
 }
 /// The keyboard's height in pixels, None where Android doesn't tell (before Android 11).
 pub fn ime_height() -> Option<f32> {
@@ -205,12 +220,23 @@ pub fn notes_account(http: &str, code: &str, secret: &str, on: bool) {
         Ok(())
     });
 }
-/// Ask for permission to show notifications (Android 13 and up), if it hasn't been given.
-pub fn ask_notify() {
+/// Ask for notifications (Android 13 and up ask the player). By itself (`tapped` false) only the
+/// first time; the player switching them on asks again, or opens the phone's settings when asking can't.
+pub fn ask_notify(tapped: bool) {
     with(|env, a| {
-        env.call_method(a, "askNotify", "()V", &[])?;
+        env.call_method(a, "askNotify", "(Z)V", &[JValue::Bool(tapped as u8)])?;
         Ok(())
     });
+}
+/// Whether notifications can be shown: "granted", "ask" (the player can be asked), "blocked" (only the
+/// phone's settings can turn them on).
+pub fn notify_state() -> String {
+    with(|env, a| {
+        let o = env.call_method(a, "notifyState", "()Ljava/lang/String;", &[])?.l()?;
+        text(env, o)
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 /// A notification from the server. Shown only while the game isn't on screen, and each one once
 /// (the background check knows which it has had).
@@ -227,6 +253,34 @@ pub fn note_json(t: &str) {
         notify(&note);
     }
 }
+/// A `Latest` message as it arrives on a socket's own thread: a game in the background says when a
+/// new build is out (`Notes.newBuild`), as soon as the server is.
+pub fn latest_json(t: &str) {
+    if let Ok(crate::net::FromServer::Latest { build }) = serde_json::from_str(t) {
+        if build > crate::net::APP_BUILD {
+            with(|env, a| {
+                env.call_method(a, "latest", "(I)V", &[JValue::Int(build as i32)])?;
+                Ok(())
+            });
+        }
+    }
+}
+/// Pick an image for the profile picture (the phone's picker); `take_pic` has it once it's ready.
+pub fn pick_pic() {
+    with(|env, a| {
+        env.call_method(a, "pickPic", "()V", &[])?;
+        Ok(())
+    });
+}
+/// The picked profile picture, once: a square PNG of `PIC_PX` pixels, base64.
+pub fn take_pic() -> Option<String> {
+    with(|env, a| {
+        let o = env.call_method(a, "takePic", "()Ljava/lang/String;", &[])?.l()?;
+        text(env, o)
+    })
+    .flatten()
+    .filter(|s| !s.is_empty())
+}
 /// What a tapped notification asks for, once: "room:CODE" (an invite) or "chat:CODE" (a message).
 pub fn take_open() -> Option<String> {
     with(|env, a| {
@@ -238,15 +292,25 @@ pub fn take_open() -> Option<String> {
 }
 
 // ---------- updating ----------
-/// Download the newest APK and hand it to the system's installer (it asks the player).
-pub fn update(url: &str) {
+/// The server names `build` as the newest: find out whether the APK at `url` is (see `update_state`).
+pub fn update_check(url: &str, build: u32) {
     with(|env, a| {
         let u = JObject::from(env.new_string(url)?);
-        env.call_method(a, "update", "(Ljava/lang/String;)V", &[JValue::Object(&u)])?;
+        env.call_method(a, "updateCheck", "(Ljava/lang/String;I)V", &[JValue::Object(&u), JValue::Int(build as i32)])?;
         Ok(())
     });
 }
-/// How the update is going: "" (not started), "get:<percent>", "install" (the installer is up), "err:<why>".
+/// Download build `build` (checked: never one that's no newer) and hand it to the system's installer,
+/// which asks the player; while that waits, this brings it back.
+pub fn update(url: &str, build: u32) {
+    with(|env, a| {
+        let u = JObject::from(env.new_string(url)?);
+        env.call_method(a, "update", "(Ljava/lang/String;I)V", &[JValue::Object(&u), JValue::Int(build as i32)])?;
+        Ok(())
+    });
+}
+/// How the update is going: "" (not started), "check" (looking whether the published APK is new),
+/// "stale" (it isn't yet), "get:<percent>", "install" (the installer waits), "done", "err:<why>".
 pub fn update_state() -> String {
     with(|env, a| {
         let o = env.call_method(a, "updateState", "()Ljava/lang/String;", &[])?.l()?;

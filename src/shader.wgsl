@@ -1,6 +1,9 @@
 // FlunkieBal scene shader: one uber-shader, the instance's `params.x` picks the material.
 // 0 lit · 1 unlit · 2 soft disc (smoke, glow) · 3 lawn · 4 referee gaze fan · 5 sky · 6 water · 7 volleyball
-// 8 wood · 9 pavers · 10 dance floor · 11 facades · 12 brick · 13 bark · 14 leaves · 15 grass blades (vs_grass) · 16 plaster · 17 asphalt · 18 light beam
+// 8 wood · 9 pavers · 10 dance floor · 11 facades · 12 brick · 13 bark · 14 leaves · 15 grass blades (vs_grass) · 16 plaster · 17 asphalt · 18 light beam · 19 regolith (the moon)
+// 20 glass and what's in it (blended; see m_glass)
+// 21 puff (smoke, dust) · 22 the ball's speed streaks: effects, drawn by fs_fx only
+// The sky (5) with params.y = 1 is space: black, stars, the Milky Way and the Earth.
 //
 // Lighting is physically based (GGX specular, Fresnel, energy-conserving diffuse) with a sun, up to six
 // lamps with inverse-square falloff, a hemisphere/bounce ambient with reflections, soft shadows from
@@ -126,6 +129,15 @@ fn vs_main(v: VIn) -> VOut {
   let kind = i32(v.params.x + 0.5);
   if (kind == 14) { o.color.a = length(v.pos); } // how deep in the clump: inner leaves get less light
   o.params = v.params;
+  if (kind == 22) {
+    // a ribbon piece: the matrix's columns are its four corners (tail left, head left, head right, tail
+    // right), w how far along the trail each is, so neighbouring pieces share their edges exactly
+    let s = v.pos.x + 0.5;
+    let c = mix(mix(v.m0, v.m1, s), mix(v.m3, v.m2, s), v.pos.y + 0.5);
+    o.clip = g.view_proj * vec4<f32>(c.xyz, 1.0);
+    o.wpos = c.xyz;
+    o.uv = vec2<f32>(c.w, v.uv.y);
+  }
   return o;
 }
 
@@ -310,7 +322,7 @@ fn vs_grass(v: GIn) -> VOut {
   let blade = v.vi / 7u;
   let j = v.vi % 7u;
   let tile = vec2<i32>(i32(floor(v.m3.x + 0.5)), i32(floor(v.m3.z + 0.5)));
-  var h0 = pcg(blade * 2654435769u ^ (u32(tile.x) * 73856093u) ^ (u32(tile.y) * 19349663u));
+  var h0 = pcg((blade * 2654435769u) ^ (u32(tile.x) * 73856093u) ^ (u32(tile.y) * 19349663u));
   let h1 = pcg(h0); let h2 = pcg(h1); let h3 = pcg(h2); let h4 = pcg(h3); let h5 = pcg(h4); let h6 = pcg(h5); let h7 = pcg(h6);
   let root2 = (vec2<f32>(tile) + vec2<f32>(unit(h0), unit(h1))) * GRASS_TILE;
   let root = vec3<f32>(root2.x, 0.0, root2.y);
@@ -386,8 +398,17 @@ fn shadow_at(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
   let rot = mat2x2<f32>(cs.x, cs.y, -cs.y, cs.x);
   var s = 0.0;
   var k = array<vec2<f32>, 8>(vec2<f32>(-0.61, 0.21), vec2<f32>(0.41, -0.79), vec2<f32>(0.93, 0.32), vec2<f32>(-0.18, -0.48), vec2<f32>(0.17, 0.95), vec2<f32>(-0.95, -0.27), vec2<f32>(0.55, 0.43), vec2<f32>(-0.39, 0.68));
-  for (var j = 0; j < 8; j = j + 1) {
+  for (var j = 0; j < 4; j = j + 1) {
     s = s + textureSampleCompareLevel(shadow_map, shadow_smp, uv + rot * k[j] * r, d);
+  }
+  // the first four taps (spread round the whole disc) agree: fully lit or fully in shadow, the
+  // other four would too. Only the penumbra takes all eight
+  if (s > 0.0 && s < 4.0) {
+    for (var j = 4; j < 8; j = j + 1) {
+      s = s + textureSampleCompareLevel(shadow_map, shadow_smp, uv + rot * k[j] * r, d);
+    }
+  } else {
+    s = s * 2.0;
   }
   // no hard line where the shadow map ends
   let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
@@ -431,15 +452,71 @@ fn brdf(base: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f
 
 struct Surf { base: vec3<f32>, n: vec3<f32>, rough: f32, f0: f32, ao: f32, trans: f32 };
 
+struct BallMat { base: vec3<f32>, rough: f32, f0: f32, glow: vec3<f32> };
+/// The balls (`scene::BALLS`, same order): uv.x round the ball, uv.y pole to pole.
+fn ball_mat(uv: vec2<f32>, st: i32) -> BallMat {
+  // a volleyball's panels: three bands, each turned half a step from the last
+  let k = fract(uv.x * 3.0 + floor(uv.y * 3.0) * 0.5);
+  let seam = smoothstep(0.0, 0.03, abs(fract(uv.x * 3.0) - 0.5) - 0.47);
+  var c = array<vec3<f32>, 3>(vec3<f32>(0.96, 0.74, 0.12), vec3<f32>(0.1, 0.3, 0.7), vec3<f32>(0.95, 0.93, 0.86));
+  var m = BallMat(vec3<f32>(0.0), 0.38, 0.04, vec3<f32>(0.0));
+  if (st == 2) {
+    c = array<vec3<f32>, 3>(vec3<f32>(1.0, 0.45, 0.12), vec3<f32>(0.9, 0.22, 0.5), vec3<f32>(0.36, 0.14, 0.56));
+  } else if (st == 3) {
+    c = array<vec3<f32>, 3>(vec3<f32>(0.035), vec3<f32>(0.06), vec3<f32>(0.045));
+    m.glow = vec3<f32>(0.2, 1.0, 0.45) * seam * 1.6;
+    m.rough = 0.3;
+  } else if (st == 4) {
+    c = array<vec3<f32>, 3>(vec3<f32>(0.95, 0.97, 1.0), vec3<f32>(0.55, 0.8, 1.0), vec3<f32>(0.82, 0.92, 1.0));
+    m.rough = 0.14;
+    m.f0 = 0.08;
+  }
+  var base = c[2];
+  if (k < 0.333) { base = c[0]; } else if (k < 0.666) { base = c[1]; }
+  m.base = base * (1.0 - seam * 0.5);
+  if (st == 1) {
+    // a beach ball: six gores, red, white, yellow, white, blue, white
+    let gi = i32(floor(fract(uv.x) * 6.0));
+    let g6 = array<vec3<f32>, 6>(vec3<f32>(0.9, 0.12, 0.1), vec3<f32>(0.95), vec3<f32>(0.98, 0.82, 0.12), vec3<f32>(0.95), vec3<f32>(0.1, 0.38, 0.88), vec3<f32>(0.95));
+    let pole = smoothstep(0.09, 0.07, min(uv.y, 1.0 - uv.y));
+    m.base = mix(g6[clamp(gi, 0, 5)], vec3<f32>(0.95), pole);
+    m.rough = 0.25;
+    m.f0 = 0.06;
+  } else if (st == 5) {
+    // gold, its seams darker
+    m.base = vec3<f32>(1.0, 0.7, 0.22) * (1.0 - seam * 0.45);
+    m.rough = 0.26;
+    m.f0 = 0.6;
+  } else if (st == 6) {
+    // a basketball: orange, black lines round it and over it
+    let mer = smoothstep(0.47, 0.485, abs(fract(uv.x * 2.0) - 0.5));
+    let eq = smoothstep(0.012, 0.004, abs(uv.y - 0.5));
+    m.base = mix(vec3<f32>(0.85, 0.36, 0.09), vec3<f32>(0.03), max(mer, eq));
+    m.rough = 0.72;
+  } else if (st == 7) {
+    // a disco ball: little mirrors, each a touch different, with dark grout between
+    let q = vec2<f32>(uv.x * 28.0, uv.y * 14.0);
+    let tile = floor(q);
+    let f = abs(fract(q) - 0.5);
+    let grout = smoothstep(0.42, 0.48, max(f.x, f.y));
+    m.base = mix(vec3<f32>(0.55 + 0.4 * hash2(tile)), vec3<f32>(0.05), grout);
+    m.rough = mix(0.08, 0.6, grout);
+    m.f0 = mix(0.9, 0.04, grout);
+  }
+  return m;
+}
+
 fn shade(s: Surf, wpos: vec3<f32>) -> vec3<f32> {
   let v = normalize(g.cam_pos.xyz - wpos);
   let n = s.n;
   let f0 = vec3<f32>(s.f0);
   let rough = clamp(s.rough, 0.08, 1.0);
-  let sh = shadow_at(wpos, n);
   let spot = g.sun_dir.w > 0.0;
-  let sun_sh = select(sh, 1.0, spot);
   let l = normalize(g.sun_dir.xyz);
+  // the sun's shadow only matters where the sun reaches (from the front, or through leaves and blades)
+  var sh = 1.0;
+  if (spot || s.trans > 0.0 || dot(n, l) > 0.0) { sh = shadow_at(wpos, n); }
+  let sun_sh = select(sh, 1.0, spot);
   var col = brdf(s.base, n, v, l, rough, f0) * g.sun_col.rgb * sun_sh;
   // light through leaves and blades from behind
   if (s.trans > 0.0) {
@@ -605,23 +682,345 @@ fn m_sky(i: VOut) -> vec4<f32> {
   let t = g.misc.x;
   let p = i.wpos;
   let d = normalize(p - g.cam_pos.xyz);
+  if (i.params.y > 0.5) { return vec4<f32>(space(d, t), a); }
   let h = clamp(d.y, -0.2, 1.0);
   col = mix(g.sky_hor.rgb, g.sky_top.rgb, pow(max(h, 0.0), 0.45)) * 1.1;
   let s = max(dot(d, normalize(g.sun_dir.xyz)), 0.0);
-  col = col + g.sun_col.rgb * (pow(s, 900.0) * 6.0 + pow(s, 14.0) * 0.16 + pow(s, 3.0) * 0.05);
-  // layered clouds, lit from the sun's side
-  if (h > 0.02) {
-    let cp = d.xz / (h + 0.15) * 1.6 + vec2<f32>(t * 0.008, 0.0);
-    let dens = fbm(cp) * 0.7 + vnoise(cp * 3.7) * 0.3;
-    let cl = smoothstep(0.5, 0.82, dens);
-    let lit = 0.75 + 0.45 * s;
-    col = mix(col, vec3<f32>(1.0, 0.96, 0.92) * lit * 1.25, cl * 0.6 * smoothstep(0.02, 0.22, h));
+  // the sun: a disc too bright to look at (the bloom makes its glare), and the sky glowing round it
+  col = col + g.sun_col.rgb * (smoothstep(0.99955, 0.9998, s) * 12.0 + pow(s, 900.0) * 6.0 + pow(s, 14.0) * 0.16 + pow(s, 3.0) * 0.05);
+  // fair-weather cumulus on a layer high up: crowding together and thinning out towards the horizon, their
+  // tops lit by the sun, their bellies grey, a silver lining where the sun is behind their thin edges
+  if (h > 0.0) {
+    let hi = g.misc.y > 0.0;
+    let cp = d.xz / (d.y + 0.08) * 0.9 + vec2<f32>(t * 0.012, t * 0.004);
+    var q = cp;
+    if (hi) {
+      q = cp + (vec2<f32>(fbm(cp * 0.6 + vec2<f32>(3.1, 7.7)), fbm(cp * 0.6 + vec2<f32>(8.3, 1.9))) - vec2<f32>(0.5)) * 1.2;
+    }
+    let n0 = fbm(q * 0.8) * 0.65 + fbm(q * 2.3 + vec2<f32>(1.7, 9.2)) * 0.25 + vnoise(q * 7.0) * 0.1;
+    let dens = smoothstep(0.52, 0.74, n0);
+    if (dens > 0.001) {
+      // is there more cloud towards the sun? Then this bit is in its shade
+      var lit = 0.6;
+      if (hi) {
+        let q2 = q + normalize(g.sun_dir.xz + vec2<f32>(0.0001)) * 0.18;
+        let n1 = fbm(q2 * 0.8) * 0.65 + fbm(q2 * 2.3 + vec2<f32>(1.7, 9.2)) * 0.25 + vnoise(q2 * 7.0) * 0.1;
+        lit = clamp(0.5 + (n0 - n1) * 4.0, 0.0, 1.0);
+      }
+      let sunlit = g.sun_col.rgb * 0.33 * mix(0.55, 1.15, lit);
+      let belly = mix(g.sky_top.rgb, vec3<f32>(0.62, 0.66, 0.74), 0.5) * 0.9;
+      var cc = mix(belly, sunlit, mix(0.35, 1.0, lit) * (1.0 - 0.5 * dens * dens));
+      cc = cc + g.sun_col.rgb * pow(s, 8.0) * (1.0 - dens) * 0.6;
+      col = mix(col, cc, dens * smoothstep(0.0, 0.18, h) * 0.95);
+    }
   }
   if (d.y < 0.0) { col = mix(g.sky_hor.rgb, g.ground_col.rgb * 0.8, clamp(-d.y * 6.0, 0.0, 1.0)); }
   // the horizon dissolves into the same haze the far trees do
   let sky_fog = 1.0 - exp(-g.fog.w * 45.0 / max(d.y, 0.03));
   col = mix(col, fog_col(d), clamp(sky_fog, 0.0, 1.0));
   return vec4<f32>(col, a);
+}
+/// A star field in cells round the sky: one star in a few cells, its brightness and colour from the cell.
+fn stars(d: vec3<f32>, k: f32, dens: f32) -> vec3<f32> {
+  let q = d * k;
+  let c = floor(q);
+  let h = hash2(c.xy + vec2<f32>(c.z * 17.31, c.z * 3.7));
+  if (h < 1.0 - dens) { return vec3<f32>(0.0); }
+  let h2 = hash2(c.yz + vec2<f32>(c.x * 9.13, 4.1));
+  let h3 = hash2(c.zx + vec2<f32>(2.3, c.y * 5.7));
+  let at = c + vec3<f32>(0.5) + (vec3<f32>(h2, h3, h) - vec3<f32>(0.5)) * 0.5;
+  let r = length(q - at);
+  let b = pow(h2, 6.0) * 5.0 + 0.25;
+  let tint = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(1.0, 0.85, 0.65), h3);
+  return tint * b * exp(-r * r * 22.0);
+}
+const EARTH: vec3<f32> = vec3<f32>(0.2, 0.16, -0.967);
+const EARTH_R: f32 = 0.036;
+/// Space, from the moon: no air, so a black sky full of stars, the Milky Way across it, the sun a hard
+/// white disc (bloom makes its glare), and the Earth hanging there, lit from the side by the same sun.
+fn space(d: vec3<f32>, t: f32) -> vec3<f32> {
+  let l = normalize(g.sun_dir.xyz);
+  var col = vec3<f32>(0.0005, 0.0006, 0.001);
+  // the Milky Way: a band of haze and many more stars, round a tilted great circle
+  let mw_n = normalize(vec3<f32>(0.62, 0.55, 0.56));
+  let band = exp(-pow(dot(d, mw_n), 2.0) * 26.0);
+  let ax = normalize(cross(mw_n, vec3<f32>(0.0, 1.0, 0.0)));
+  let along = vec2<f32>(dot(d, ax), dot(d, cross(mw_n, ax)));
+  let cloud = fbm(along * 6.0 + vec2<f32>(3.0, 1.0)) * fbm(along * 15.0);
+  let dust = smoothstep(0.35, 0.6, fbm(along * 22.0 + vec2<f32>(9.0, 2.0)));
+  col = col + vec3<f32>(0.05, 0.045, 0.06) * band * cloud * (1.0 - dust * 0.7);
+  col = col + stars(d, 260.0, 0.06 + band * 0.12) + stars(d, 520.0, 0.04 + band * 0.25) * 0.5;
+  // the sun: a sharp disc, too bright to look at
+  let s = max(dot(d, l), 0.0);
+  col = col + g.sun_col.rgb * (smoothstep(0.99985, 0.99992, s) * 30.0 + pow(s, 2000.0) * 2.0 + pow(s, 60.0) * 0.02);
+  // the Earth
+  let e = normalize(EARTH);
+  let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), e));
+  let up = cross(e, right);
+  let o = d - e * dot(d, e);
+  let x = dot(o, right) / EARTH_R;
+  let y = dot(o, up) / EARTH_R;
+  let r2 = x * x + y * y;
+  if (dot(d, e) > 0.0 && r2 < 1.25) {
+    let z = sqrt(max(1.0 - r2, 0.0));
+    // its own surface normal, towards us; then turned slowly, the way the Earth turns
+    let n = normalize(right * x + up * y - e * z);
+    let spin = t * 0.004;
+    let lon = atan2(n.x, n.z) + spin;
+    let lat = n.y;
+    let uvp = vec2<f32>(lon * 1.6, lat * 3.2);
+    let landn = fbm(uvp * 1.4 + vec2<f32>(4.0, 7.0)) + vnoise(uvp * 5.0) * 0.18;
+    let land = smoothstep(0.55, 0.6, landn);
+    let ice = smoothstep(0.82, 0.92, abs(lat));
+    var surf = mix(vec3<f32>(0.02, 0.07, 0.2), mix(vec3<f32>(0.12, 0.2, 0.07), vec3<f32>(0.36, 0.3, 0.18), smoothstep(0.6, 0.75, landn)), land);
+    let clouds = smoothstep(0.5, 0.75, fbm(uvp * 2.3 + vec2<f32>(t * 0.002, 1.0)) * 0.7 + vnoise(uvp * 7.0) * 0.3);
+    surf = mix(surf, vec3<f32>(0.9), max(clouds * 0.85, ice));
+    let lit = max(dot(n, l), 0.0);
+    // the sea glints where the sun reflects off it
+    let glint = pow(max(dot(reflect(-l, n), -d), 0.0), 40.0) * (1.0 - land) * (1.0 - clouds) * 0.6;
+    var ec = surf * g.sun_col.rgb * lit * 0.9 + g.sun_col.rgb * glint;
+    // the air round it: a blue rim on the lit side
+    let rim = pow(1.0 - z, 3.0);
+    ec = ec + vec3<f32>(0.15, 0.32, 0.8) * rim * smoothstep(-0.15, 0.3, lit) * 0.9;
+    // city lights on the night side
+    let night = smoothstep(0.05, -0.1, dot(n, l)) * land * (1.0 - clouds) * smoothstep(0.75, 0.85, vnoise(uvp * 30.0));
+    ec = ec + vec3<f32>(1.0, 0.7, 0.35) * night * 0.08;
+    let edge = smoothstep(1.0, 0.94, r2);
+    col = mix(col, ec, edge);
+    // a thin glow of atmosphere just outside the edge
+    col = col + vec3<f32>(0.1, 0.25, 0.7) * smoothstep(1.25, 1.0, r2) * (1.0 - edge) * smoothstep(-0.2, 0.4, dot(normalize(right * x + up * y), l)) * 0.4;
+  }
+  if (d.y < 0.0) { col = mix(col, g.ground_col.rgb * 0.5, clamp(-d.y * 30.0, 0.0, 1.0)); }
+  return col;
+}
+
+/// Value noise with its slope: (value, d/dx, d/dy).
+fn vnoise_d(p: vec2<f32>) -> vec3<f32> {
+  let i = floor(p); let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let du = 6.0 * f * (1.0 - f);
+  let a = hash2(i); let b = hash2(i + vec2<f32>(1.0, 0.0));
+  let c = hash2(i + vec2<f32>(0.0, 1.0)); let d = hash2(i + vec2<f32>(1.0, 1.0));
+  let k1 = b - a; let k2 = c - a; let k3 = a - b - c + d;
+  return vec3<f32>(a + k1 * u.x + k2 * u.y + k3 * u.x * u.y, du * vec2<f32>(k1 + k3 * u.y, k2 + k3 * u.x));
+}
+/// A boot print at `q`, in the print's own frame (x along the foot): (depth, d/dx, d/dy, tread).
+fn boot(q: vec2<f32>) -> vec4<f32> {
+  let e = q / vec2<f32>(0.15, 0.06);
+  let r = length(e);
+  if (r > 1.0) { return vec4<f32>(0.0); }
+  // a flat-bottomed dip with soft walls, the sole's ridges across it
+  let wall = smoothstep(1.0, 0.75, r);
+  let ridge = smoothstep(0.3, 0.0, abs(fract(q.x * 22.0 + abs(q.y) * 6.0) - 0.5)) * wall;
+  let g = e / max(r, 0.0001) * (1.0 / 0.25) * step(0.75, r) * 0.02;
+  return vec4<f32>(-wall * 0.02, g / vec2<f32>(0.15, 0.06), ridge);
+}
+/// Old footprints: scattered round the pitch every which way, and trails from the base, the lander and the
+/// rover. (depth slope x, slope z, darkening, tread)
+fn prints(q: vec2<f32>) -> vec4<f32> {
+  var out = vec4<f32>(0.0);
+  // trodden round the pitch: in cells, each with a print turned its own way
+  let near = exp(-dot(q * vec2<f32>(0.09, 0.065), q * vec2<f32>(0.09, 0.065)));
+  let cell = floor(q * 2.6);
+  let h = hash2(cell + vec2<f32>(11.0, 4.0));
+  if (h > 1.0 - near * 0.7) {
+    let a = hash2(cell + vec2<f32>(2.0, 9.0)) * 6.2831;
+    let ctr = (cell + vec2<f32>(0.5) + (vec2<f32>(hash2(cell), hash2(cell + 3.0)) - 0.5) * 0.4) / 2.6;
+    let d = q - ctr;
+    let cs = vec2<f32>(cos(a), sin(a));
+    let b = boot(vec2<f32>(dot(d, cs), dot(d, vec2<f32>(-cs.y, cs.x))));
+    let g = b.y * cs + b.z * vec2<f32>(-cs.y, cs.x);
+    out = out + vec4<f32>(g, select(0.0, 1.0, b.x < 0.0), b.w);
+  }
+  // trails: a step every 0.7 m, left and right
+  var segs = array<vec4<f32>, 3>(vec4<f32>(14.5, 8.0, 5.0, 6.5), vec4<f32>(-14.6, -10.2, -5.0, -7.5), vec4<f32>(11.4, -14.0, 4.0, -8.5));
+  for (var k = 0; k < 3; k = k + 1) {
+    let a0 = segs[k].xy; let a1 = segs[k].zw;
+    let ax = normalize(a1 - a0);
+    let along = dot(q - a0, ax);
+    let len = length(a1 - a0);
+    if (along < -0.5 || along > len + 0.5) { continue; }
+    let st = floor(along / 0.36);
+    let side = select(-0.12, 0.12, fract(st * 0.5) > 0.25);
+    let lx = along - (st + 0.5) * 0.36;
+    let ly = dot(q - a0, vec2<f32>(-ax.y, ax.x)) - side;
+    let b = boot(vec2<f32>(lx, ly));
+    let g = b.y * ax + b.z * vec2<f32>(-ax.y, ax.x);
+    out = out + vec4<f32>(g, select(0.0, 1.0, b.x < 0.0), b.w);
+  }
+  return out;
+}
+/// Light on the moon's dust: it throws light back the way it came (Lommel-Seeliger), so the ground stays
+/// as bright at its edges and at a low sun as head on, and it surges when the sun is right behind you.
+/// The sun, the lamps and the weak blue earthshine; shadows are black, nothing scatters light into them.
+/// `ao`: how open to the sky and the lit ground round it this point is (1 open, less in hollows).
+fn shade_moon(base: vec3<f32>, n: vec3<f32>, wpos: vec3<f32>, occl: f32, ao: f32) -> vec3<f32> {
+  let v = normalize(g.cam_pos.xyz - wpos);
+  let l = normalize(g.sun_dir.xyz);
+  let mu0 = dot(n, l);
+  let mu = max(dot(n, v), 0.05);
+  var col = vec3<f32>(0.0);
+  if (mu0 > 0.0) {
+    let ls = 2.0 * mu0 / (mu0 + mu);
+    let phase = max(dot(v, l), 0.0);
+    let surge = 1.0 + 0.45 * pow(phase, 12.0);
+    // a hollow gets a little less of the sun too: its walls hide some of the sun's disc and glare
+    col = base * g.sun_col.rgb * mix(mu0, ls, 0.6) * surge * shadow_at(wpos, n) * occl * mix(1.0, ao, 0.35);
+  }
+  // the sunlit dust all round throws light back into the shadows, most on walls facing it, so a shadow
+  // on the moon is dark but never black: what's in it stays readable (about a quarter of the sunlit side)
+  col = col + base * g.sun_col.rgb * (0.11 + 0.1 * (1.0 - max(n.y, 0.0))) * ao * (0.4 + 0.6 * max(l_up(), 0.0));
+  for (var i = 0; i < 6; i = i + 1) {
+    let r = g.lp[i].w;
+    if (r <= 0.0) { continue; }
+    let pv = g.lp[i].xyz - wpos;
+    let d = length(pv);
+    let q = d / r;
+    let win = clamp(1.0 - q * q * q * q, 0.0, 1.0);
+    if (win <= 0.0) { continue; }
+    col = col + base * g.lc[i].rgb * (win * win / (1.0 + d * d)) * max(dot(n, pv / max(d, 0.0001)), 0.0);
+  }
+  let hemi = mix(g.ground_col.rgb, g.sky_top.rgb, n.y * 0.5 + 0.5);
+  return col + base * hemi * g.misc.w * ao;
+}
+/// How high the sun stands (0 at the horizon).
+fn l_up() -> f32 {
+  return normalize(g.sun_dir.xyz).y;
+}
+// 19: regolith, the moon's dust (params.w = 1 on the ground itself, 0 on rocks), from the surface texture
+// (`moon::surface`: slope x, slope y, height, brightness; the same at every size), laid over the ground at
+// five sizes at once, each turned and moved so the tiles never line up. Its heights also give the sun's
+// shadows inside every crater and behind every pebble.
+@group(1) @binding(0) var moon_tex: texture_2d<f32>;
+@group(1) @binding(1) var moon_smp: sampler;
+const SURF_N: f32 = 512.0;
+/// heights in the texture run ±SURF_H of a tile (`moon::SURF_H` / `moon::TEX`)
+const SURF_H: f32 = 0.078125;
+
+fn surf_uv(q: vec2<f32>, size: f32, cs: vec2<f32>, off: vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(q.x * cs.x - q.y * cs.y, q.x * cs.y + q.y * cs.x) / size + off;
+}
+fn surf_lod(fp: f32, size: f32) -> f32 {
+  return max(log2(max(fp * SURF_N / size, 0.00001)) - 0.5, 0.0);
+}
+/// One size of it: (slope along world x, slope along world z, brightness, height).
+fn surf_layer(q: vec2<f32>, size: f32, cs: vec2<f32>, off: vec2<f32>, lod: f32) -> vec4<f32> {
+  let t = textureSampleLevel(moon_tex, moon_smp, surf_uv(q, size, cs, off), lod);
+  let sl = (t.xy - vec2<f32>(0.5)) * 4.0;
+  return vec4<f32>(sl.x * cs.x + sl.y * cs.y, -sl.x * cs.y + sl.y * cs.x, t.w * 2.0, t.z);
+}
+/// Ambient occlusion from one size: how far below the ground round it this point lies (its height
+/// against a blurred copy, a few mip levels up).
+fn surf_ao(q: vec2<f32>, size: f32, cs: vec2<f32>, off: vec2<f32>, lod: f32, h: f32) -> f32 {
+  let hb = textureSampleLevel(moon_tex, moon_smp, surf_uv(q, size, cs, off), lod + 3.0).z;
+  return clamp(1.0 + (h - hb) * 7.0, 0.45, 1.1);
+}
+/// How much of the sun reaches here past the bumps of one size: a walk towards the sun over its heights.
+fn surf_sun(q: vec2<f32>, size: f32, cs: vec2<f32>, off: vec2<f32>, lod: f32, l: vec3<f32>) -> f32 {
+  let uv = surf_uv(q, size, cs, off);
+  let h0 = textureSampleLevel(moon_tex, moon_smp, uv, lod).z;
+  let lx = normalize(l.xz + vec2<f32>(0.00001));
+  let dir = vec2<f32>(lx.x * cs.x - lx.y * cs.y, lx.x * cs.y + lx.y * cs.x);
+  let rise = l.y / max(length(l.xz), 0.001);
+  var vis = 1.0;
+  for (var k = 1; k <= 8; k = k + 1) {
+    let d = f32(k * k) * 0.0012;
+    let hk = textureSampleLevel(moon_tex, moon_smp, uv + dir * d, lod).z;
+    let above = (hk - h0) * 2.0 * SURF_H - d * rise;
+    vis = min(vis, clamp(1.0 - above / (d * 0.12 + 0.0012), 0.0, 1.0));
+  }
+  return vis;
+}
+fn m_regolith(i: VOut) -> vec4<f32> {
+  let n0 = normalize(i.nrm);
+  let p = i.wpos;
+  let q = p.xz;
+  let fp = footprint(p, n0);
+  let l = normalize(g.sun_dir.xyz);
+  // Low graphics (no shadows, misc.y = 0): fewer sizes, no shadows from the texture
+  let hi = g.misc.y > 0.0;
+  var base = i.color.rgb;
+  var dh = vec2<f32>(0.0);
+  var occl = 1.0;
+  var ao = 1.0;
+  if (i.params.w > 0.5) {
+    // the five sizes: 0.6 m … 1.1 km
+    var sizes = array<f32, 5>(0.62, 4.3, 29.0, 190.0, 1250.0);
+    var angs = array<f32, 5>(0.0, 2.1, 4.3, 1.1, 5.4);
+    var alb = 1.0;
+    // the hills' and crater rims' own shadows and how open the sky is over them, worked out with the
+    // terrain (`moon::terrain`, in uv)
+    occl = smoothstep(0.0, 1.0, i.uv.x);
+    ao = i.uv.y;
+    for (var k = 0; k < 5; k = k + 1) {
+      if (!hi && (k == 0 || k == 4)) { continue; }
+      let cs = vec2<f32>(cos(angs[k]), sin(angs[k]));
+      let off = vec2<f32>(f32(k) * 0.37, f32(k) * 0.61);
+      let lod = surf_lod(fp, sizes[k]);
+      if (lod > 9.5) { continue; }
+      let s = surf_layer(q, sizes[k], cs, off, lod);
+      dh = dh + s.xy * 0.34;
+      alb = alb * pow(max(s.z, 0.05), 0.55);
+      // hollows of the middle sizes (small craters, the dips between lumps)
+      if ((k == 1 || k == 2) && lod < 7.0) {
+        ao = ao * mix(surf_ao(q, sizes[k], cs, off, lod, s.w), 1.0, smoothstep(4.0, 7.0, lod));
+      }
+      // the sun's shadows of the two smaller sizes (pebbles, small craters), while they're big enough to see
+      if (hi && k < 2 && lod < 4.0 && l.y > 0.0) {
+        // the finest grains' shadows only darken: at a pixel's size they'd be speckle
+        let sv = mix(surf_sun(q, sizes[k], cs, off, lod, l), 1.0, smoothstep(1.5, 4.0, lod));
+        occl = min(occl, select(sv, 0.5 + 0.5 * sv, k == 0));
+      }
+    }
+    // maria and highlands, a touch of brown here and there
+    base = base * alb * (0.85 + 0.3 * fbm(q * 0.004 + vec2<f32>(3.0, 8.0)));
+    base = base * mix(vec3<f32>(1.0), vec3<f32>(1.05, 1.0, 0.93), smoothstep(0.4, 0.8, fbm(q * 0.02)));
+    // slopes of the hills show fresher, brighter dust
+    base = base * (1.0 + 0.4 * (1.0 - n0.y));
+    // footprints and the rover's tracks
+    let pr = prints(q) * resolve(fp, 0.06);
+    dh = dh + pr.xy;
+    base = base * (1.0 - 0.12 * pr.z) * (1.0 + 0.1 * pr.w);
+    let tx = q.x - 13.0 - sin(q.y * 0.045) * 5.0;
+    let wheel = abs(tx) - 0.75;
+    let groove = smoothstep(0.16, 0.1, abs(wheel));
+    if (groove > 0.0) {
+      let chev = step(0.5, fract(q.y * 5.0 + abs(wheel) * 4.0));
+      dh = dh + vec2<f32>(sign(tx) * smoothstep(0.16, 0.08, abs(wheel)) * sign(wheel) * 0.4, (chev - 0.5) * 0.25) * groove * resolve(fp, 0.05);
+      base = base * (1.0 - 0.08 * groove);
+    }
+    // churned up round the pitch, where the dust is darker
+    base = base * (1.0 - 0.12 * pitch_wear(q * vec2<f32>(0.8, 0.95)));
+  } else {
+    // rock: the same surface wrapped round it from three sides, darker and harder, dust on its top
+    let w0 = pow(abs(n0), vec3<f32>(4.0));
+    let w = w0 / (w0.x + w0.y + w0.z);
+    let sz = 1.4;
+    let lx = surf_lod(fp, sz);
+    let tx = textureSampleLevel(moon_tex, moon_smp, p.zy / sz, lx);
+    let ty = textureSampleLevel(moon_tex, moon_smp, p.xz / sz + vec2<f32>(0.3, 0.7), lx);
+    let tz = textureSampleLevel(moon_tex, moon_smp, p.xy / sz + vec2<f32>(0.6, 0.2), lx);
+    let sx = (tx.xy - vec2<f32>(0.5)) * 4.0;
+    let sy = (ty.xy - vec2<f32>(0.5)) * 4.0;
+    let szz = (tz.xy - vec2<f32>(0.5)) * 4.0;
+    let bend = vec3<f32>(0.0, sx.y, sx.x) * w.x + vec3<f32>(sy.x, 0.0, sy.y) * w.y + vec3<f32>(szz.x, szz.y, 0.0) * w.z;
+    let a = tx.w * w.x + ty.w * w.y + tz.w * w.z;
+    base = base * 0.8 * pow(max(a * 2.0, 0.05), 1.3);
+    base = mix(base, i.color.rgb * 1.05, smoothstep(0.75, 0.95, n0.y) * 0.5);
+    let nn = normalize(n0 - bend * 0.5);
+    // a rock's underside and foot get less of the sky and the lit ground; its crevices too
+    let rao = mix(0.35, 1.0, smoothstep(-0.6, 0.5, n0.y)) * clamp(0.7 + a * 0.6, 0.6, 1.1);
+    var col = shade_moon(base, nn, p, 1.0, rao);
+    col = fogged(col, p);
+    return vec4<f32>(col, i.color.a);
+  }
+  // tilt the normal by the slopes, in the ground's own frame
+  let ta = normalize(vec3<f32>(1.0, 0.0, 0.0) - n0 * n0.x);
+  let tb = normalize(cross(ta, n0));
+  let nn = normalize(n0 - ta * dh.x - tb * dh.y);
+  var col = shade_moon(base, nn, p, occl, ao);
+  col = fogged(col, p);
+  return vec4<f32>(col, i.color.a);
 }
 // 14: leaves
 fn m_leaf(i: VOut) -> vec4<f32> {
@@ -650,6 +1049,7 @@ fn m_leaf(i: VOut) -> vec4<f32> {
 @fragment fn fs_lawn(i: VOut) -> @location(0) vec4<f32> { let r = m_lawn(i); return finish(r.rgb, r.a); }
 @fragment fn fs_sky(i: VOut) -> @location(0) vec4<f32> { let r = m_sky(i); return finish(r.rgb, r.a); }
 @fragment fn fs_leaf(i: VOut) -> @location(0) vec4<f32> { let r = m_leaf(i); return finish(r.rgb, 1.0); }
+@fragment fn fs_regolith(i: VOut) -> @location(0) vec4<f32> { let r = m_regolith(i); return finish(r.rgb, r.a); }
 
 @fragment
 fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
@@ -691,13 +1091,9 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     col = shade(Surf(i.color.rgb * 0.6, nn, 0.06, 0.02, 1.0, 0.0), p);
     col = fogged(col, p);
   } else if (kind == 7) {
-    // a worn three-colour volleyball: panels around the ball, yellow · blue · white
-    let k = fract(i.uv.x * 3.0 + floor(i.uv.y * 3.0) * 0.5);
-    var base = vec3<f32>(0.95, 0.93, 0.86);
-    if (k < 0.333) { base = vec3<f32>(0.96, 0.74, 0.12); } else if (k < 0.666) { base = vec3<f32>(0.1, 0.3, 0.7); }
-    let seam = smoothstep(0.0, 0.03, abs(fract(i.uv.x * 3.0) - 0.5) - 0.47);
-    base = base * (1.0 - seam * 0.5);
-    col = shade(Surf(base, n, 0.38, 0.04, 1.0, 0.0), p) + i.color.rgb * i.params.y;
+    // the thrower's ball (`scene::BALLS`, params.w)
+    let b = ball_mat(i.uv, i32(i.params.w + 0.5));
+    col = shade(Surf(b.base, n, b.rough, b.f0, 1.0, 0.0), p) + b.glow + i.color.rgb * i.params.y;
   } else if (kind == 8) {
     // wooden planks: floors run along x, walls are vertical boards; params.w = 1 for a varnished floor
     let wallish = abs(n.y) < 0.5;
@@ -808,6 +1204,11 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   } else if (kind == 14) {
     col = m_leaf(i).rgb;
     a = 1.0;
+  } else if (kind == 20) {
+    let r = m_glass(i, ff); col = r.rgb; a = r.a;
+  } else if (kind == 19) {
+    // regolith is drawn by fs_regolith (it needs the moon's texture, which only that pipeline has)
+    col = shade_moon(i.color.rgb, n, p, 1.0, 1.0);
   } else if (kind == 18) {
     // a beam of light in smoky air: soft at its edges, dying away from the lamp
     let view = normalize(g.cam_pos.xyz - p);
@@ -834,6 +1235,188 @@ fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   // in a dark room the referee's gaze is a hint on the floor, not a floodlight
   if (kind == 4 && g.grade.w > 0.0) { a = a * 0.32; }
   return finish(col, a);
+}
+
+// 20: glass (or clear plastic) and what's in it. color: the glass's own colour and how much it shows when
+// empty; params.y: the height (world) of the liquid's surface; params.w: the liquid (0 none, 1 beer,
+// 2 water), + 4 on the pass that draws only the far wall (drawn first, then the near one: the triangles of
+// one mesh aren't sorted). Light comes through it: the sun or a lamp behind it glows in the colours of the
+// glass and the beer, brightest looking straight into it and along the walls, where it gathers.
+fn m_glass(i: VOut, ff: bool) -> vec4<f32> {
+  let p = i.wpos;
+  let far = i.params.w > 3.5;
+  if (far == ff) { discard; }
+  let liquid = i32(i.params.w - select(0.0, 4.0, far) + 0.5);
+  var n = normalize(i.nrm);
+  if (!ff) { n = -n; }
+  let v = normalize(g.cam_pos.xyz - p);
+  let l = normalize(g.sun_dir.xyz);
+  let ndv = clamp(dot(n, v), 0.0, 1.0);
+  let sh = shadow_at(p, n);
+  let level = i.params.y;
+  let full = liquid > 0 && p.y < level;
+  var through = i.color.rgb;
+  var a = i.color.a;
+  // how much light the glass scatters and colours (clear plastic hardly: what's behind shows through as it
+  // is, by the blending), and the liquid in it
+  var scat = clamp(1.2 - dot(through, vec3<f32>(0.333)), 0.08, 1.0);
+  if (full && liquid == 1) {
+    // beer: amber, cloudy enough to hide what's behind it
+    through = through * vec3<f32>(1.0, 0.62, 0.16);
+    a = mix(a, 1.0, 0.6);
+    scat = 1.0;
+  } else if (full) {
+    through = through * vec3<f32>(0.8, 0.92, 1.0);
+    a = a + 0.12;
+    scat = scat + 0.12;
+  }
+  // light that has come through glass and liquid comes out deeper in colour
+  let tc = through * through * 2.0;
+  let hemi = mix(g.ground_col.rgb, g.sky_top.rgb, n.y * 0.5 + 0.5);
+  let ld = max(dot(n, l), 0.0);
+  // the head on a beer: a few millimetres of foam, white and dull
+  if (full && liquid == 1 && p.y > level - 0.007) {
+    let c = vec3<f32>(0.93, 0.88, 0.76) * (hemi * g.misc.w + g.sun_col.rgb * (0.25 + ld * 0.5) * sh);
+    return vec4<f32>(fogged(c, p), select(1.0, 0.5, far));
+  }
+  // the surface of the liquid seen through the glass: a brighter line
+  let edge = select(0.0, 1.0 - smoothstep(0.0, 0.004, abs(p.y - level)), liquid > 0);
+  // light scattered in the glass and the liquid, seen from in front
+  // (dark where it's thick with colour: lit from the front, a beer bottle is brown, not orange)
+  var body = through * through * (hemi * g.misc.w * 0.7 + g.sun_col.rgb * ld * 0.25 * sh);
+  // light coming through: the far wall lit from outside, the sun straight behind, and the rim where
+  // refraction gathers it along the walls
+  let behind = max(dot(-v, l), 0.0);
+  var glow = g.sun_col.rgb * tc * sh * scat * 0.7 * (0.3 * max(dot(-n, l), 0.0) + 1.3 * pow(behind, 12.0) + 0.45 * pow(1.0 - ndv, 3.0) * (0.2 + 0.8 * behind));
+  // reflections: the sky and the ground in the glass, and sharp highlights of the sun and the lamps
+  let r = reflect(-v, n);
+  let fr = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+  let env = mix(g.ground_col.rgb * 0.7, mix(g.sky_hor.rgb, g.sky_top.rgb, clamp(r.y, 0.0, 1.0)), smoothstep(-0.15, 0.15, r.y));
+  var spec = g.sun_col.rgb * pow(max(dot(r, l), 0.0), 600.0) * 10.0 * sh;
+  for (var k = 0; k < 6; k = k + 1) {
+    let rg = g.lp[k].w;
+    if (rg <= 0.0) { continue; }
+    let pv = g.lp[k].xyz - p;
+    let d = length(pv);
+    let q = d / rg;
+    let win = clamp(1.0 - q * q * q * q, 0.0, 1.0);
+    if (win <= 0.0) { continue; }
+    let ldk = pv / max(d, 0.0001);
+    let e = g.lc[k].rgb * (win * win / (1.0 + d * d));
+    spec = spec + e * pow(max(dot(r, ldk), 0.0), 300.0) * 4.0;
+    body = body + through * through * e * max(dot(n, ldk), 0.0) * 0.25;
+    glow = glow + e * tc * scat * (0.35 * max(dot(-n, ldk), 0.0) + 1.6 * pow(max(dot(-v, ldk), 0.0), 12.0));
+  }
+  if (far) {
+    // the far wall: only what it lets through, and a little of itself
+    let c = body * a * 0.5 + glow;
+    let af = clamp(a * 0.5 + dot(glow, vec3<f32>(0.3)), 0.0, 1.0);
+    return vec4<f32>(fogged(c / max(af, 0.02), p), af);
+  }
+  body = body + through * edge * 0.6 * (hemi + g.sun_col.rgb * 0.3);
+  // what it adds up to, as light over what's behind (alpha blending scales colour by alpha: divide it back)
+  let prem = body * a + glow * 0.6 + env * fr * g.misc.w * 1.4 + spec;
+  let af = clamp(a + fr * 0.6 + dot(spec + glow * 0.3, vec3<f32>(0.33)), 0.0, 1.0);
+  return vec4<f32>(fogged(prem / max(af, 0.02), p), af);
+}
+
+// ---------- effects (fs_fx): puffs of smoke and dust, the ball's speed streaks ----------
+
+/// The camera-facing frame at a point: right, up, towards the eye (as `scene::billboard` builds it).
+fn facing(p: vec3<f32>) -> mat3x3<f32> {
+  let f = normalize(g.cam_pos.xyz - p);
+  let r = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), f) + vec3<f32>(0.0001, 0.0, 0.0));
+  return mat3x3<f32>(r, cross(f, r), f);
+}
+/// How much haze lies between the eye and a point: for light that's added, not blended over.
+fn fx_clear(p: vec3<f32>) -> f32 {
+  return exp(-length(p - g.cam_pos.xyz) * g.fog.w);
+}
+
+/// 21: a puff of smoke or dust. A ball of billows that churn, fray at the rim and thin out as it spreads,
+/// lit like a little cloud: rounder light from the sun's side, darker where more of it lies towards the
+/// sun, a glow when the light comes through it from behind, and the lamps. color: tint, opacity;
+/// params: y its seed, z its age (0…1), w how much it's lit (1) or just its colour (0).
+fn m_puff(i: VOut) -> vec4<f32> {
+  let p = i.wpos;
+  let seed = i.params.y;
+  let age = i.params.z;
+  let q = i.uv * 2.0 - vec2<f32>(1.0);
+  let r0 = length(q);
+  if (r0 >= 1.0) { return vec4<f32>(0.0); }
+  // each one turned its own way, and turning on slowly as it rolls
+  let an = seed * 6.2831853 + age * (seed - 0.5) * 3.0;
+  let cs = cos(an);
+  let sn = sin(an);
+  let rot = mat2x2<f32>(cs, sn, -sn, cs);
+  let qr = rot * q;
+  let t = g.misc.x;
+  let o = vec2<f32>(seed * 37.1, seed * 91.7);
+  let drift = vec2<f32>(0.0, t * 0.09 + age * 0.8);
+  let lump = fbm(qr * (1.6 + age * 0.8) + o - drift) * 0.78 + vnoise(qr * 4.6 + o * 1.3 + drift.yx * 1.7) * 0.22;
+  // dense in the middle, eaten away at the rim, more and more ragged as it spreads
+  let body = 1.0 - r0 * r0;
+  let dens = smoothstep(0.0, 0.55 - age * 0.15, body + (lump - 0.5) * (0.9 + age * 0.9) - age * 0.22);
+  if (dens <= 0.001) { return vec4<f32>(0.0); }
+  let fr = facing(p);
+  // a rounded surface to light, bumped by the billows
+  let nz = sqrt(max(1.0 - r0 * r0, 0.0));
+  let n = normalize(fr[0] * q.x + fr[1] * q.y + fr[2] * (nz + 0.35) + (fr[0] * (lump - 0.5) + fr[1] * (0.5 - lump)) * 0.6);
+  let v = fr[2];
+  let spot = g.sun_dir.w > 0.0;
+  let l = normalize(g.sun_dir.xyz);
+  // what lies towards the sun shades this bit of it
+  let ls = rot * vec2<f32>(dot(l, fr[0]), dot(l, fr[1]));
+  let toward = fbm(qr * (1.6 + age * 0.8) + o - drift + ls * 0.45);
+  let self_sh = 1.0 - 0.55 * smoothstep(0.25, 0.75, toward) * (1.0 - r0);
+  let sh = shadow_at(p, v);
+  let sun_sh = select(sh, 1.0, spot);
+  let wrap = dot(n, l) * 0.5 + 0.5;
+  let behind = pow(max(dot(-v, l), 0.0), 5.0) * (1.2 - dens);
+  let hemi = mix(g.ground_col.rgb, g.sky_top.rgb, n.y * 0.5 + 0.5) * g.misc.w * 0.95;
+  var light = hemi + g.sun_col.rgb * sun_sh * ((0.12 + 0.6 * wrap * wrap) * self_sh + behind * 1.3);
+  for (var k = 0; k < 6; k = k + 1) {
+    let rg = g.lp[k].w;
+    if (rg <= 0.0) { continue; }
+    let pv = g.lp[k].xyz - p;
+    let d = length(pv);
+    let qq = d / rg;
+    let win = clamp(1.0 - qq * qq * qq * qq, 0.0, 1.0);
+    if (win <= 0.0) { continue; }
+    let pl = pv / max(d, 0.0001);
+    var lsh = 1.0;
+    if (spot && k == 0) { lsh = sh; }
+    let e = g.lc[k].rgb * (win * win / (1.0 + d * d)) * lsh;
+    light = light + e * (0.25 + 0.6 * max(dot(n, pl), 0.0) * self_sh + 1.6 * pow(max(dot(-v, pl), 0.0), 5.0) * (1.2 - dens));
+  }
+  let col = mix(i.color.rgb, i.color.rgb * light, i.params.w);
+  return vec4<f32>(fogged(col, p), clamp(dens * i.color.a, 0.0, 1.0));
+}
+
+/// 22: a speed streak behind the ball, one ribbon each (see vs_main and `scene::ball_fx`): a clean white
+/// line, soft only at its edges, fading in from its point. Added light. uv: x along (0 its point, 1 by the
+/// ball), y across; color: curveball (0…1), speed (0…1), _, strength; params.y its length in metres.
+fn m_trail(i: VOut) -> vec4<f32> {
+  let u = clamp(i.uv.x, 0.0, 1.0);
+  let x = i.uv.y * 2.0 - 1.0;
+  let sp = i.color.y;
+  let edge = 1.0 - smoothstep(0.45, 1.0, abs(x));
+  // faint for a slow ball, bright for a hard throw
+  let e = edge * smoothstep(0.0, 0.3, u) * mix(0.5, 1.0, u) * (0.15 + 1.1 * sp);
+  return vec4<f32>(vec3<f32>(1.0, 0.99, 0.97) * e * fx_clear(i.wpos), i.color.w);
+}
+
+/// The effects' own entry point (blended and added passes, `gfx::pipe_of_fx`): keeps their noise out of fs_main.
+@fragment
+fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
+  let kind = i32(i.params.x + 0.5);
+  var r = vec4<f32>(0.0);
+  if (kind == 21) {
+    r = m_puff(i);
+  } else {
+    r = m_trail(i);
+  }
+  return finish(r.rgb, r.a);
 }
 
 fn finish(col: vec3<f32>, a: f32) -> vec4<f32> {

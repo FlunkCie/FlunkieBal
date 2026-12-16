@@ -219,3 +219,15 @@ impl Out {
         }
     }
 }
+
+/// The bank's stream as samples at `RATE`, decoded by the browser (off the main thread).
+pub async fn decode(mp3: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+    let ctx = web_sys::OfflineAudioContext::new_with_number_of_channels_and_length_and_sample_rate(2, 1, RATE).ok()?;
+    // decoding takes the buffer away, so it gets a copy
+    let bytes = js_sys::Uint8Array::from(mp3);
+    let p = ctx.decode_audio_data(&bytes.buffer()).ok()?;
+    let b: AudioBuffer = wasm_bindgen_futures::JsFuture::from(p).await.ok()?.dyn_into().ok()?;
+    let l = b.get_channel_data(0).ok()?;
+    let r = if b.number_of_channels() > 1 { b.get_channel_data(1).ok()? } else { l.clone() };
+    Some((l, r))
+}

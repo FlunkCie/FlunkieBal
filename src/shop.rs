@@ -1,9 +1,10 @@
-//! The item shop: every piece of clothing, hairstyle, costume and shop hat, as cards on a full screen of its
+//! The item shop: every piece of clothing, hairstyle, costume, shop hat, ball and beer, as cards on a full screen of its
 //! own. The Featured tab changes every day and is cheaper that day (`net::featured`, `net::price_on`: the
 //! server charges the same); costumes cost less than their pieces (`net::bundle_price`).
 //! Tapping a card opens it big: buy it, wear it, or try it on (your player in the clubhouse wears it).
 
 use super::{anton, bold};
+use crate::ui::fade;
 use crate::app::{now_ms, FlunkiApp, Sheet};
 use crate::audio::{self, Cue};
 use crate::body;
@@ -19,7 +20,10 @@ const RARITY: [(&str, Color32, Color32); 5] = [
     ("EPIC", Color32::from_rgb(0xd0, 0x6b, 0xff), Color32::from_rgb(0x58, 0x1f, 0xa8)),
     ("LEGENDARY", Color32::from_rgb(0xff, 0xb3, 0x3a), Color32::from_rgb(0xb0, 0x42, 0x13)),
 ];
-const TABS: [&str; 9] = ["Featured", "Costumes", "Hair", "Face", "Top", "Trousers", "Shoes", "Back", "Hats"];
+const TABS: [&str; 11] = ["Featured", "Costumes", "Hair", "Face", "Top", "Trousers", "Shoes", "Back", "Hats", "Balls", "Beers"];
+const HATS_TAB: usize = 8;
+const BALLS_TAB: usize = 9;
+const BEERS_TAB: usize = 10;
 /// The tabs with clothes for one body: costumes and the slots (`body::SLOTS`, from tab 2).
 fn body_tab(tab: usize) -> bool {
     (1..=7).contains(&tab)
@@ -29,6 +33,28 @@ const PAGES: [&[u8]; 3] = [include_bytes!("../assets/shop0.png"), include_bytes!
 /// The shop's day: days since 1970, UTC, like the server's (`net::price_on`).
 fn today() -> u64 {
     (now_ms() / 86_400_000.0) as u64
+}
+/// Seconds since 1970, UTC, like the server's (`net::price_at`).
+fn now_secs() -> u64 {
+    (now_ms() / 1000.0) as u64
+}
+/// "2:14:05", or "5h 12m" for longer.
+pub(crate) fn left_text(secs: u64) -> String {
+    if secs >= 3 * 3600 {
+        format!("{}h {:02}m", secs / 3600, secs / 60 % 60)
+    } else {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    }
+}
+/// The flash deal on now, and how long it has left (seconds).
+pub(crate) fn flash_now() -> Option<(Ware, u64)> {
+    let s = now_secs();
+    let left = net::FLASH_SECS - s % net::FLASH_SECS;
+    find(net::flash(s)).map(|w| (w, left))
+}
+/// The window the flash deal on now belongs to (to remember an ad was closed for it).
+pub(crate) fn flash_window() -> u64 {
+    now_secs() / net::FLASH_SECS
 }
 
 /// Something for sale, as the shop shows it.
@@ -47,6 +73,25 @@ pub(crate) struct Ware {
 }
 fn ware(c: &net::Item) -> Ware {
     Ware { id: c.id, name: c.name, rarity: c.rarity, price: c.price, slot: Some(body::slot_of(c)), rig: body::rig_of(c), icon: (c.id - 32) as usize }
+}
+/// The balls and beers for sale (the free ones aren't).
+fn balls_beers(ball: bool) -> impl Iterator<Item = Ware> {
+    let n = if ball { crate::scene::BALLS.len() } else { crate::scene::BEERS.len() };
+    (0..n as u8).filter_map(move |k| {
+        let id = if ball { net::ball_item(k) } else { net::beer_item(k) };
+        let price = net::price_of(id)?;
+        let name = if ball { crate::scene::BALLS[k as usize].name } else { crate::scene::BEERS[k as usize].name };
+        Some(Ware { id, name, rarity: net::hat_rarity(price), price, slot: None, rig: 2, icon: 0 })
+    })
+}
+/// Open the shop on a ball or a beer (from the profile sheet's pickers).
+pub(crate) fn open_at(app: &mut FlunkiApp, item: u8) {
+    app.open_shop();
+    app.shop_tab = match net::ball_or_beer(item) {
+        Some((true, _)) => BALLS_TAB,
+        _ => BEERS_TAB,
+    };
+    app.shop_pick = Some(item);
 }
 fn hats() -> impl Iterator<Item = Ware> {
     net::SHOP.iter().map(|&(h, price)| Ware { id: h, name: crate::scene::HAT_NAMES[h as usize], rarity: net::hat_rarity(price), price, slot: None, rig: 2, icon: net::CLOTHES.len() + h as usize - 1 })
@@ -73,7 +118,7 @@ fn today_price(app: &FlunkiApp, w: &Ware) -> (u32, Option<u32>) {
     match net::bundle(w.id) {
         Some(b) => (w.price, Some(full_price(app, &b)).filter(|f| *f > w.price)),
         None => {
-            let now = net::price_on(w.id, today()).unwrap_or(w.price);
+            let now = net::price_at(w.id, now_secs()).unwrap_or(w.price);
             (now, Some(w.price).filter(|p| *p > now))
         }
     }
@@ -85,6 +130,9 @@ fn featured() -> (Vec<Ware>, Vec<Ware>) {
 }
 
 fn owns(app: &FlunkiApp, w: &Ware) -> bool {
+    if net::ball_or_beer(w.id).is_some() {
+        return app.save.has_item(w.id);
+    }
     match (w.slot, net::bundle(w.id)) {
         (Some(_), _) => app.save.has_item(w.id),
         (None, Some(b)) => b.items.iter().all(|i| app.save.has_item(*i)),
@@ -92,6 +140,11 @@ fn owns(app: &FlunkiApp, w: &Ware) -> bool {
     }
 }
 fn wears(app: &FlunkiApp, w: &Ware) -> bool {
+    match net::ball_or_beer(w.id) {
+        Some((true, k)) => return app.save.my_ball() == k,
+        Some((false, k)) => return app.save.my_beer() == k,
+        None => {}
+    }
     let mine = body::Wear::from_bytes(app.save.profile.wear);
     match (w.slot, net::bundle(w.id)) {
         (Some(s), _) => mine.rig() == w.rig && mine.piece(s).is_some_and(|c| c.id == w.id),
@@ -132,17 +185,31 @@ pub(crate) fn tried_on(mine: body::Wear, hat: &mut u8, id: u8) -> body::Wear {
     }
 }
 fn wear_it(app: &mut FlunkiApp, w: &Ware) {
-    match w.slot.or(net::bundle(w.id).map(|_| 0)) {
-        Some(_) => app.save.profile.wear = dressed(body::Wear::from_bytes(app.save.profile.wear), w).to_bytes(),
-        None => app.save.profile.hat = w.id,
+    match net::ball_or_beer(w.id) {
+        Some((true, k)) => app.save.profile.ball = k,
+        Some((false, k)) => app.save.profile.beer = k,
+        None => match w.slot.or(net::bundle(w.id).map(|_| 0)) {
+            Some(_) => app.save.profile.wear = dressed(body::Wear::from_bytes(app.save.profile.wear), w).to_bytes(),
+            None => app.save.profile.hat = w.id,
+        },
     }
     app.save.store();
     app.hub_cheer = 1.1;
 }
-
 /// The picture of a ware, from the shop's pages.
 pub(super) fn picture(ui: &Ui, tex: &[egui::TextureHandle], w: &Ware, r: Rect) {
     let p = ui.painter();
+    // balls and beers are drawn, not pictures
+    if let Some((ball, k)) = net::ball_or_beer(w.id) {
+        let s = r.width().min(r.height());
+        p.add(egui::Shape::ellipse_filled(pos2(r.center().x, r.center().y + s * 0.42), vec2(s * 0.3, s * 0.05), Color32::from_black_alpha(60)));
+        if ball {
+            super::ball_icon(p, r.center(), s * 0.32, &crate::scene::BALLS[k as usize]);
+        } else {
+            super::bottle_icon(p, pos2(r.center().x, r.center().y + s * 0.42), s * 0.85, &crate::scene::BEERS[k as usize]);
+        }
+        return;
+    }
     let (page, k) = (w.icon / 64, (w.icon % 64) as f32);
     let Some(t) = tex.get(page) else { return };
     let (col, row) = (k % 8.0, (k / 8.0).floor());
@@ -352,9 +419,30 @@ pub(crate) fn shop(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
             };
             let mut chosen = None;
             if app.shop_tab == 0 {
+                // the flash deal: one thing, a big discount, a clock running down
+                if let Some((fw, left)) = flash_now() {
+                    let t = ui.input(|i| i.time) as f32;
+                    section(ui, "FLASH DEAL", &mut y);
+                    let hot = Color32::from_rgb(0xff, 0x4a, 0x3a);
+                    let p = ui.painter();
+                    p.text(pos2(x0 + 168.0, y - 26.0), Align2::LEFT_CENTER, format!("{}% OFF", net::FLASH_OFF), bold(16.0), hot);
+                    let clock = format!("{FIRE} ENDS IN {}", left_text(left));
+                    p.text(pos2(x0 + w, y - 26.0), Align2::RIGHT_CENTER, clock, bold(16.0), if left < 600 && (t * 3.0).fract() < 0.5 { Color32::WHITE } else { hot });
+                    let fh = (w * 0.55).min(area.height() * 0.5);
+                    let r = Rect::from_min_size(pos2(x0, y), vec2(w, fh));
+                    if card(ui, app, &tex, &fw, r, true).clicked() {
+                        chosen = Some(fw);
+                    }
+                    // a pulsing ring round it, to draw the eye
+                    let k = 0.5 + 0.5 * (t * 3.0).sin();
+                    ui.painter().rect_stroke(r.expand(2.0 + 2.0 * k), 16.0, Stroke::new(2.0, fade(hot, 0.4 + 0.5 * k)), StrokeKind::Outside);
+                    y += fh + gap + 10.0;
+                }
                 let (big, small) = featured();
                 section(ui, "FEATURED", &mut y);
-                ui.painter().text(pos2(x0 + 140.0, y - 26.0), Align2::LEFT_CENTER, format!("ALL {}% OFF TODAY", net::FEATURED_OFF), bold(16.0), Color32::from_rgb(0xff, 0x6a, 0x6a));
+                let until = 86_400 - now_secs() % 86_400;
+                ui.painter().text(pos2(x0 + 140.0, y - 26.0), Align2::LEFT_CENTER, format!("{}% OFF · NEW IN {}", net::FEATURED_OFF, left_text(until)), bold(16.0), Color32::from_rgb(0xff, 0x6a, 0x6a));
+                ui.ctx().request_repaint();
                 let bw = (w - gap) / 2.0;
                 // tall, but never taller than what's on screen
                 let bh = (bw * 1.35).min(area.height() - 50.0).max(bw * 0.8);
@@ -369,7 +457,9 @@ pub(crate) fn shop(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
                 grid(ui, &small, &mut y, &mut chosen);
             } else {
                 let mut wares: Vec<Ware> = match app.shop_tab {
-                    8 => hats().collect(),
+                    HATS_TAB => hats().collect(),
+                    BALLS_TAB => balls_beers(true).collect(),
+                    BEERS_TAB => balls_beers(false).collect(),
                     1 => costumes(app).into_iter().map(|c| c.0).filter(|w| w.rig == app.shop_body as usize).collect(),
                     t => body::items(app.shop_body as usize, t - 2).map(ware).collect(),
                 };
@@ -399,7 +489,7 @@ pub(crate) fn shop(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect) {
 }
 
 fn find(id: u8) -> Option<Ware> {
-    net::clothes(id).map(ware).or_else(|| hats().find(|h| h.id == id))
+    net::clothes(id).map(ware).or_else(|| hats().find(|h| h.id == id)).or_else(|| balls_beers(true).chain(balls_beers(false)).find(|b| b.id == id))
 }
 fn find_in(app: &FlunkiApp, id: u8) -> Option<Ware> {
     find(id).or_else(|| costumes(app).into_iter().find(|c| c.0.id == id).map(|c| c.0))
@@ -447,6 +537,7 @@ fn detail(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect, tex: &[egui::Textu
         y += 42.0;
         let whose = if w.rig == 1 { "women" } else { "men" };
         let what = match (w.slot, net::bundle(w.id)) {
+            _ if net::ball_or_beer(w.id).is_some() => if net::ball_or_beer(w.id).unwrap().0 { "Ball: the one you throw, for everyone to see".to_string() } else { "Beer: the bottles at your feet and in your hand".to_string() },
             (Some(s), _) => format!("{} · for {whose}", body::SLOTS[s].0),
             (None, Some(b)) => format!("Costume: {} pieces · for {whose}", b.items.len()),
             (None, None) => "Hat".to_string(),
@@ -459,26 +550,31 @@ fn detail(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect, tex: &[egui::Textu
         // buttons: try on · buy / wear
         let bh = 48.0;
         let row = Rect::from_min_size(pos2(r.left() + 16.0, r.bottom() - bh - 16.0), vec2(cw - 32.0, bh));
+        // a ball or a beer isn't tried on: just the one button
+        let bb = net::ball_or_beer(w.id).is_some();
         let half = (row.width() - 10.0) / 2.0;
-        let try_r = Rect::from_min_size(row.min, vec2(half, bh));
-        let act_r = Rect::from_min_size(row.min + vec2(half + 10.0, 0.0), vec2(half, bh));
-        let tr = ui.allocate_rect(try_r, Sense::click());
-        let p = ui.painter();
-        p.rect_filled(try_r, 12.0, Color32::from_black_alpha(if tr.hovered() { 150 } else { 110 }));
-        p.text(try_r.center(), Align2::CENTER_CENTER, "TRY ON", anton(20.0), Color32::WHITE);
-        if tr.clicked() {
-            audio::ui(Cue::Tap);
-            app.try_on = Some(w.id);
-            app.shop_trying = true;
+        let act_r = if bb { row } else { Rect::from_min_size(row.min + vec2(half + 10.0, 0.0), vec2(half, bh)) };
+        if !bb {
+            let try_r = Rect::from_min_size(row.min, vec2(half, bh));
+            let tr = ui.allocate_rect(try_r, Sense::click());
+            let p = ui.painter();
+            p.rect_filled(try_r, 12.0, Color32::from_black_alpha(if tr.hovered() { 150 } else { 110 }));
+            p.text(try_r.center(), Align2::CENTER_CENTER, "TRY ON", anton(20.0), Color32::WHITE);
+            if tr.clicked() {
+                audio::ui(Cue::Tap);
+                app.try_on = Some(w.id);
+                app.shop_trying = true;
+            }
         }
         let (owned, worn) = (owns(app, &w), wears(app, &w));
         let can_buy = app.save.online() && app.social.ready && !app.social.buying && app.save.coins >= now;
-        let (label, fill, col) = if worn && w.slot.is_none() && net::bundle(w.id).is_none() {
+        let hat = w.slot.is_none() && net::bundle(w.id).is_none() && !bb;
+        let (label, fill, col) = if worn && hat {
             ("TAKE OFF".to_string(), Color32::WHITE, Color32::from_rgb(0x12, 0x1c, 0x52))
         } else if worn {
-            (format!("{CHECK} WEARING"), Color32::from_black_alpha(90), Color32::from_rgb(0x8f, 0xf0, 0x8f))
+            (format!("{CHECK} {}", if bb { "YOURS" } else { "WEARING" }), Color32::from_black_alpha(90), Color32::from_rgb(0x8f, 0xf0, 0x8f))
         } else if owned {
-            ("WEAR".to_string(), Color32::WHITE, Color32::from_rgb(0x12, 0x1c, 0x52))
+            ((if bb { "USE IT" } else { "WEAR" }).to_string(), Color32::WHITE, Color32::from_rgb(0x12, 0x1c, 0x52))
         } else if can_buy {
             (format!("BUY {COIN} {now}"), Color32::from_rgb(0xff, 0xd8, 0x4a), Color32::from_rgb(0x2a, 0x1a, 0x05))
         } else {
@@ -489,7 +585,7 @@ fn detail(app: &mut FlunkiApp, ctx: &egui::Context, sr: Rect, tex: &[egui::Textu
         p.rect_filled(act_r, 12.0, fill);
         p.text(act_r.center(), Align2::CENTER_CENTER, label, anton(20.0), col);
         if ar.clicked() {
-            if worn && w.slot.is_none() && net::bundle(w.id).is_none() {
+            if worn && hat {
                 // a hat comes off again
                 audio::ui(Cue::Tick);
                 app.save.profile.hat = 0;
@@ -659,7 +755,7 @@ pub(super) fn locker(app: &mut FlunkiApp, ui: &mut Ui, w: f32) -> bool {
         p.text(r.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, "MORE", bold(11.0), Color32::WHITE);
         if resp.clicked() {
             audio::ui(Cue::Tap);
-            to_shop = Some(TABS.len() - 1);
+            to_shop = Some(HATS_TAB);
         }
     });
     let _ = w;

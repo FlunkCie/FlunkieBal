@@ -5,8 +5,11 @@ pub mod arenas;
 pub mod body;
 pub mod audio;
 pub mod chalk;
+pub mod cine;
+pub mod dust;
 pub mod gfx;
 pub mod model;
+pub mod moon;
 pub mod nature;
 pub mod net;
 pub mod voice;
@@ -77,6 +80,20 @@ mod web {
     #[wasm_bindgen]
     pub fn flunki_text_hit(x: f32, y: f32) -> bool {
         crate::ui::TEXT_RECTS.with(|t| t.borrow().iter().any(|r| r.expand(6.0).contains(egui::pos2(x, y))))
+    }
+
+    /// True when (x, y) in CSS pixels is on a switch that turns notifications on: the page then asks the
+    /// browser for permission during the tap itself, which browsers require.
+    #[wasm_bindgen]
+    pub fn flunki_notify_hit(x: f32, y: f32) -> bool {
+        crate::ui::NOTIFY_RECTS.with(|t| t.borrow().iter().any(|r| r.contains(egui::pos2(x, y))))
+    }
+
+    /// True when (x, y) in CSS pixels is on the button that picks a profile picture: the page opens its
+    /// file picker during the tap itself, which browsers require.
+    #[wasm_bindgen]
+    pub fn flunki_pic_hit(x: f32, y: f32) -> bool {
+        crate::ui::PIC_RECTS.with(|t| t.borrow().iter().any(|r| r.contains(egui::pos2(x, y))))
     }
 
     #[wasm_bindgen(start)]

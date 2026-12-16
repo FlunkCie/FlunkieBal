@@ -10,3 +10,4 @@
 .idea/
 /core/target
 flunkiebal-data.json*
+.env

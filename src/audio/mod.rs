@@ -1,5 +1,5 @@
-//! Sound. Everything is synthesised (no audio files): `bank` lists the sounds and `sfx`/`amb`
-//! make them, once, into sample buffers. They're played at a place in the world (panned and
+//! Sound. Everything is synthesised: `bank` lists the sounds and `sfx`/`amb` make them into
+//! sample buffers, ahead of time (`tools/sounds.sh` → `assets/sounds.mp3`, decoded at startup). They're played at a place in the world (panned and
 //! quieter with distance from the camera, plus the room's reverb) by our own mixer on the desktop
 //! and Android (`mixer`, `device`) or by Web Audio in the browser (`web`). Each place has its
 //! beds (loops: wind in the leaves, a café's chatter, the DJ) and its now-and-then sounds
@@ -97,30 +97,95 @@ fn place(a: ArenaKey) -> Place {
         ArenaKey::Cafe => Place { floor: 2, room: (0.7, 0.5, 0.2), beds: &[(Babble, 0.42), (Room, 0.15)], spots: &[(Clink, 4.0, 0.25, 6.0, 1.0), (Cutlery, 3.0, 0.2, 7.0, 1.0), (Whoo, 0.5, 0.2, 7.0, 1.6)], crowd: true },
         ArenaKey::Club => Place { floor: 2, room: (0.9, 0.4, 0.16), beds: &[(Music, 0.3), (Babble, 0.18)], spots: &[(Whoo, 2.0, 0.3, 9.0, 1.6), (Clink, 1.0, 0.18, 8.0, 1.0)], crowd: true },
         ArenaKey::Krakau => Place { floor: 1, room: (0.8, 0.5, 0.1), beds: &[(Traffic, 0.26), (Crickets, 0.07)], spots: &[(CarPass, 1.2, 0.3, 0.0, 0.0), (BikeBell, 0.3, 0.18, 30.0, 1.0)], crowd: false },
+        // no air, no sound from outside: what you hear is your suit's fans, and the game's own sounds
+        ArenaKey::Moon => Place { floor: 0, room: (0.3, 0.7, 0.03), beds: &[(Vent, 0.1)], spots: &[], crowd: false },
         ArenaKey::Gym => Place { floor: 2, room: (1.8, 0.3, 0.28), beds: &[(Vent, 0.22)], spots: &[(Creak, 0.5, 0.15, 12.0, 4.0)], crowd: false },
         ArenaKey::Hub => Place { floor: 2, room: (0.5, 0.5, 0.16), beds: &[(Fridge, 0.16)], spots: &[(Creak, 1.0, 0.15, 5.0, 2.0)], crowd: false },
     }
 }
 
-/// Renders the bank: on a thread of its own natively, a few milliseconds a frame in the browser.
+/// Takes delivered: (sound, take, samples).
+type Takes = Vec<(Cue, u32, Clip)>;
+
+/// Loads the bank: decodes the shipped stream (`bank::MP3`), natively on a thread of its own, in
+/// the browser by Web Audio (off the main thread). Should that fail, it's synthesised as before:
+/// on the thread, or a few milliseconds a frame in the browser.
 struct Render {
-    #[cfg(not(target_arch = "wasm32"))]
-    tx: Option<std::sync::mpsc::Sender<(Cue, u32)>>,
     #[cfg(not(target_arch = "wasm32"))]
     rx: Option<std::sync::mpsc::Receiver<(Cue, u32, Clip)>>,
     #[cfg(target_arch = "wasm32")]
     jobs: std::collections::VecDeque<Job>,
+    #[cfg(target_arch = "wasm32")]
+    decoded: std::rc::Rc<RefCell<Option<Option<Takes>>>>,
 }
+
+/// Every take of every sound, the menus first, then the match, then the places.
+fn every_take() -> Vec<(Cue, u32)> {
+    let mut order: Vec<Cue> = ALL.iter().copied().filter(|c| c.is_ui()).collect();
+    order.extend(ALL.iter().copied().filter(|c| !c.is_ui() && !c.is_loop()));
+    order.extend(ALL.iter().copied().filter(|c| c.is_loop()));
+    order.into_iter().flat_map(|c| (0..c.vars()).map(move |v| (c, v))).collect()
+}
+
+/// The takes the decoded stream lacks.
+fn missing(got: &Takes) -> Vec<(Cue, u32)> {
+    every_take().into_iter().filter(|(c, v)| !got.iter().any(|(gc, gv, _)| gc == c && gv == v)).collect()
+}
+
+/// The stream as samples, both channels at `RATE`.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_mp3(mp3: &'static [u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+    use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(mp3)), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let mut fmt = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?.format;
+    let track = fmt.default_track()?;
+    let (tid, ch) = (track.id, track.codec_params.channels.map_or(2, |c| c.count()));
+    let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).ok()?;
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    let mut buf: Option<SampleBuffer<f32>> = None;
+    loop {
+        let p = match fmt.next_packet() {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if p.track_id() != tid {
+            continue;
+        }
+        let d = match dec.decode(&p) {
+            Ok(d) => d,
+            Err(Error::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        let b = buf.get_or_insert_with(|| SampleBuffer::new(d.capacity() as u64, *d.spec()));
+        b.copy_interleaved_ref(d);
+        for f in b.samples().chunks(ch.max(1)) {
+            l.push(f[0]);
+            r.push(*f.get(1).unwrap_or(&f[0]));
+        }
+    }
+    (!l.is_empty()).then_some((l, r))
+}
+
 impl Render {
     fn new() -> Render {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (tx, jobs) = std::sync::mpsc::channel::<(Cue, u32)>();
             let (done, rx) = std::sync::mpsc::channel();
             let ok = std::thread::Builder::new()
                 .name("flunki-sounds".into())
                 .spawn(move || {
-                    while let Ok((c, v)) = jobs.recv() {
+                    let t0 = std::time::Instant::now();
+                    let got = decode_mp3(bank::MP3).map_or(Vec::new(), |(l, r)| bank::cut(&l, &r, &bank::index(bank::INDEX)));
+                    let gone = missing(&got);
+                    log::info!("sounds: {} takes decoded in {:.0} ms, {} to synthesise", got.len(), t0.elapsed().as_secs_f64() * 1000.0, gone.len());
+                    for t in got {
+                        if done.send(t).is_err() {
+                            return;
+                        }
+                    }
+                    for (c, v) in gone {
                         let mut j = Job::new(c, v);
                         let clip = loop {
                             if let Some(c) = j.step() {
@@ -128,38 +193,39 @@ impl Render {
                             }
                         };
                         if done.send((c, v, clip)).is_err() {
-                            break;
+                            return;
                         }
                     }
                 })
                 .is_ok();
-            if ok {
-                Render { tx: Some(tx), rx: Some(rx) }
-            } else {
-                Render { tx: None, rx: None }
-            }
+            Render { rx: ok.then_some(rx) }
         }
-        #[cfg(target_arch = "wasm32")]
-        Render { jobs: Default::default() }
-    }
-    /// Ask for it; `false` when there's no one to ask (render it here and now).
-    fn ask(&mut self, c: Cue, v: u32) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.tx.as_ref().map_or(false, |t| t.send((c, v)).is_ok());
         #[cfg(target_arch = "wasm32")]
         {
-            self.jobs.push_back(Job::new(c, v));
-            true
+            let decoded = std::rc::Rc::new(RefCell::new(None));
+            let d2 = decoded.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let got = web::decode(bank::MP3).await.map(|(l, r)| bank::cut(&l, &r, &bank::index(bank::INDEX)));
+                *d2.borrow_mut() = Some(got);
+            });
+            Render { jobs: Default::default(), decoded }
         }
     }
-    /// Whatever has been finished.
-    fn take(&mut self, out: &mut Vec<(Cue, u32, Clip)>) {
+    /// Whatever has arrived.
+    fn take(&mut self, out: &mut Takes) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rx) = self.rx.as_ref() {
             out.extend(rx.try_iter());
         }
         #[cfg(target_arch = "wasm32")]
         {
+            if let Some(got) = self.decoded.borrow_mut().take() {
+                let got = got.unwrap_or_default();
+                let gone = missing(&got);
+                crate::app::log_str(&format!("sounds: {} takes decoded, {} to synthesise", got.len(), gone.len()));
+                self.jobs.extend(gone.into_iter().map(|(c, v)| Job::new(c, v)));
+                out.extend(got);
+            }
             // a few milliseconds of the frame, at most
             let t0 = crate::app::now_ms();
             while let Some(j) = self.jobs.front_mut() {
@@ -178,8 +244,8 @@ impl Render {
 pub struct Audio {
     out: Out,
     render: Render,
-    /// per sound and take: 0 not asked for, 1 on its way, 2 there
-    have: Vec<u8>,
+    /// per sound and take: there to play
+    have: Vec<bool>,
     last_var: Vec<u32>,
     pub volume: f32,
     rng: Rng,
@@ -198,10 +264,10 @@ pub struct Audio {
 
 impl Audio {
     pub fn new() -> Self {
-        let mut a = Audio {
+        Audio {
             out: Out::new(),
             render: Render::new(),
-            have: vec![0; ALL.len() * MAX_VARS],
+            have: vec![false; ALL.len() * MAX_VARS],
             last_var: vec![u32::MAX; ALL.len()],
             volume: 0.8,
             rng: Rng::new(crate::app::now_ms() as u32),
@@ -216,32 +282,13 @@ impl Audio {
             run_t: 0.0,
             clap_k: 0,
             ui_t: 0.0,
-        };
-        // the menus first, then the match, then the places
-        let mut order: Vec<Cue> = ALL.iter().copied().filter(|c| c.is_ui()).collect();
-        order.extend(ALL.iter().copied().filter(|c| !c.is_ui() && !c.is_loop()));
-        order.extend(ALL.iter().copied().filter(|c| c.is_loop()));
-        for c in order {
-            a.ask(c);
-        }
-        a
-    }
-    fn ask(&mut self, c: Cue) {
-        for v in 0..c.vars() {
-            let i = id(c, v);
-            if self.have[i] == 0 {
-                self.have[i] = 1;
-                if !self.render.ask(c, v) {
-                    self.have[i] = 0;
-                }
-            }
         }
     }
     /// Call from a user gesture so browsers let the sound start.
     pub fn unlock(&mut self) {
         self.out.unlock();
     }
-    /// A take of `c` that's ready (rendered here and now if it's short and hasn't come yet).
+    /// A take of `c` that's ready (none before the bank has loaded).
     fn take_of(&mut self, c: Cue) -> Option<usize> {
         let n = c.vars();
         let mut v = self.rng.i(n as usize) as u32;
@@ -249,17 +296,10 @@ impl Audio {
             v = (v + 1 + self.rng.i(n as usize - 1) as u32) % n;
         }
         let i = id(c, v);
-        if self.have[i] != 2 {
-            if c.steps() > 1 || c.is_loop() {
-                self.ask(c);
-                // any other take that's there will do
-                let any = (0..n).find(|&w| self.have[id(c, w)] == 2)?;
-                return Some(id(c, any));
-            }
-            let mut j = Job::new(c, v);
-            let clip = j.step()?;
-            self.out.add(i, &Arc::new(clip));
-            self.have[i] = 2;
+        if !self.have[i] {
+            // any other take that's there will do
+            let any = (0..n).find(|&w| self.have[id(c, w)])?;
+            return Some(id(c, any));
         }
         self.last_var[c as usize] = v;
         Some(i)
@@ -384,7 +424,7 @@ impl Audio {
         for (c, v, clip) in done {
             let i = id(c, v);
             self.out.add(i, &Arc::new(clip));
-            self.have[i] = 2;
+            self.have[i] = true;
         }
         self.ear = cam.0;
         let fwd = (cam.1 - cam.0).normalize_or(Vec3::NEG_Z);
@@ -421,8 +461,7 @@ impl Audio {
             }
         }
         for &(c, gain) in pl.beds {
-            if self.have[id(c, 0)] != 2 {
-                self.ask(c);
+            if !self.have[id(c, 0)] {
                 continue;
             }
             let slot = match self.beds.iter().position(|s| s.0 == Some(c)) {
@@ -589,5 +628,62 @@ mod tests {
                 std::fs::write(format!("{dir}/{c:?}-{v}.wav"), w).unwrap();
             }
         }
+    }
+
+    /// The shipped bank (`assets/sounds.mp3`) is what the code makes, and decodes into the same takes.
+    #[test]
+    fn shipped_bank_is_current() {
+        let idx = index(INDEX);
+        let (l, r) = super::decode_mp3(MP3).expect("assets/sounds.mp3 decodes");
+        let got = cut(&l, &r, &idx);
+        let mut worst = (0.0f32, String::new());
+        for c in ALL {
+            for v in 0..c.vars() {
+                let e = idx.iter().find(|e| e.cue == c && e.var == v).unwrap_or_else(|| panic!("{c:?}/{v} isn't in the bank: run tools/sounds.sh"));
+                let a = render(c, v);
+                assert_eq!((e.len, e.hash), (a.len(), hash(&a)), "{c:?}/{v} has changed: run tools/sounds.sh");
+                let d = &got.iter().find(|g| g.0 == c && g.1 == v).unwrap().2;
+                assert_eq!((d.len(), d.is_stereo()), (a.len(), a.is_stereo()));
+                // where it should be (cut a sample off, it'd be ~0 dB), and as loud: noise comes back
+                // as other noise, so the whooshes differ most
+                let pow = |x: &mut dyn Iterator<Item = f32>| x.map(|s| s * s).sum::<f32>();
+                let was = pow(&mut a.l.iter().chain(&a.r).copied());
+                let err = 10.0 * (pow(&mut a.l.iter().zip(&d.l).chain(a.r.iter().zip(&d.r)).map(|(x, y)| x - y)) / was).log10();
+                let gain = 10.0 * (pow(&mut d.l.iter().chain(&d.r).copied()) / was).log10();
+                assert!(err < -6.0 && gain.abs() < 1.0, "{c:?}/{v} decodes {err:.1} dB off, {gain:+.1} dB");
+            }
+        }
+    }
+
+    /// Run by `tools/sounds.sh`: every take, as the stream (a .wav) and index that becomes the shipped bank.
+    #[test]
+    #[ignore]
+    fn bank_stream() {
+        let dir = std::env::var("FLUNKI_BANK").unwrap_or_else(|_| "/tmp/flunki-bank".into());
+        std::fs::create_dir_all(&dir).unwrap();
+        let takes: Vec<_> = ALL.iter().flat_map(|&c| (0..c.vars()).map(move |v| (c, v, render(c, v)))).collect();
+        let (s, text) = stream(&takes);
+        let mut d = Vec::new();
+        for k in 0..s.len() {
+            d.extend_from_slice(&s.l[k].to_le_bytes());
+            d.extend_from_slice(&s.r[k].to_le_bytes());
+        }
+        let mut w = Vec::new();
+        let rate = RATE as u32;
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + d.len() as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&3u16.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&rate.to_le_bytes());
+        w.extend_from_slice(&(rate * 8).to_le_bytes());
+        w.extend_from_slice(&8u16.to_le_bytes());
+        w.extend_from_slice(&32u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        w.extend_from_slice(&d);
+        std::fs::write(format!("{dir}/sounds.wav"), w).unwrap();
+        std::fs::write(format!("{dir}/sounds.txt"), text).unwrap();
     }
 }

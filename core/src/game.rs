@@ -9,6 +9,13 @@ pub const BR: f32 = 0.105; // ball radius
 pub const LINE: f32 = 6.0; // throwing lines at z = ±LINE
 pub const G: f32 = 9.81;
 pub const STEP: f32 = 1.0 / 240.0;
+/// From this much spin on (`ThrowSpec::curve`, −1…1) a throw is a curveball: a hit with it counts extra.
+pub const CURVE_MIN: f32 = 0.5;
+/// How fast a curveball is seen to spin round the way it flies (rad/s at `ball_curve` 1); its speed lines
+/// twist with it (`scene::ball_fx`).
+pub const SPIN_SEEN: f32 = 22.0;
+/// How long a match's kick-off holds play (`Game::kickoff`): the camera's tour over the pitch and the match-up.
+pub const KICKOFF: f32 = 3.8;
 pub const MAX_STRAF: u32 = 3;
 pub const HC: f32 = 0.085; // bottle centre of mass height (1.5 L PET with ~0.5 L water)
 pub const KD: f32 = 0.036; // volleyball air drag
@@ -19,8 +26,8 @@ pub const SNEAK_DUR: f32 = 3.6;
 pub const SNEAK_AMT: f32 = 0.15;
 pub const SNEAK_LEFT: f32 = 0.03;
 
-fn kb() -> f32 {
-    G / (1.33 * (R * R + HC * HC))
+fn kb(g: f32) -> f32 {
+    g / (1.33 * (R * R + HC * HC))
 }
 fn crit() -> f32 {
     (R / HC).atan()
@@ -387,6 +394,7 @@ pub struct Banner {
     pub straf: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct ThrowSpec {
     pub origin: Vec3,
     pub yaw: f32,
@@ -415,12 +423,16 @@ impl Drill {
     pub fn fmt(self, v: Option<f32>) -> String {
         match v {
             None => "–".into(),
-            Some(v) if self == Drill::Throw => format!("{} / 10", v as u32),
+            Some(v) if self == Drill::Throw => format!("{} pts", v.round() as u32),
             Some(v) => format!("{v:.1} s"),
         }
     }
 }
 pub const DRILL_THROWS: u32 = 10;
+/// A hit in the throwing drill, before its multipliers (ring, curveball): ten plain hits are 1000.
+pub const DRILL_HIT_PTS: f32 = 100.0;
+/// The most a throwing drill can score: every throw an Excellent curveball.
+pub const DRILL_MAX_PTS: f32 = DRILL_THROWS as f32 * DRILL_HIT_PTS * 1.5 * 1.2;
 pub const DRILL_RUNS: usize = 3;
 
 /// A solo drill on the pitch. Fouls cost 2 seconds instead of a Strafbier.
@@ -429,6 +441,9 @@ pub struct Train {
     pub n: u32,
     pub hits: u32,
     pub rings: u32,
+    pub curves: u32,
+    /// the throwing drill's points: every hit `DRILL_HIT_PTS` times its multipliers
+    pub pts: f32,
     pub t: f32,
     rt0: f32,
     pub pen: f32,
@@ -535,6 +550,10 @@ pub struct Smoke {
     pub s0: f32,
     pub s1: f32,
     pub o: f32,
+    /// its own look (0…1): the shape of its billows, and how it wanders
+    pub seed: f32,
+    /// from the cigarette's tip (thin, bluish, rising), not breathed out (thicker, grey-white)
+    pub tip: bool,
 }
 
 pub struct Splash {
@@ -559,15 +578,17 @@ pub struct Game {
     pub ball: Vec3,
     pub ball_vel: Vec3,
     pub ball_rot: glam::Quat,
+    /// how far the ball has turned round the way it flies (`SPIN_SEEN`): where its speed lines start
+    pub spin_a: f32,
     pub ball_curve: f32,
     pub ball_free: bool,
     pub holder: Option<(usize, usize)>, // (team, player)
     // bottle
     pub theta: f32,
-    omega: f32,
+    pub(crate) omega: f32,
     pub tip_dir: Vec3,
     pub bottle_up: bool,
-    bottle_falling: bool,
+    pub(crate) bottle_falling: bool,
     toppled: bool,
     // cans knocked over: (team, player, can) → direction
     pub knocked: Vec<((usize, usize, usize), [f32; 2])>,
@@ -590,8 +611,11 @@ pub struct Game {
     pub splash: Vec<Splash>,
     // bookkeeping
     pub game_time: f32,
+    /// seconds of the kick-off still to go (the camera's tour and the match-up): nobody throws yet, the
+    /// clock doesn't run. Set by whoever starts a match (`KICKOFF`); a screen's mirror counts its own down
+    pub kickoff: f32,
     pub clock: f32,
-    phys_acc: f32,
+    pub(crate) phys_acc: f32,
     flight_t: f32,
     flight_no: i64,
     ln_i: i64,
@@ -609,6 +633,8 @@ pub struct Game {
     pub trail: Vec<Vec3>,
     pub show_over: bool,
     pub bounds: Option<(f32, f32)>,
+    /// Gravity where the match is played (`proto::arena_gravity`): G, or the moon's.
+    pub grav: f32,
     pub train: Option<Train>,
     pub train_result: Option<(Drill, f32, String)>,
     pub tut: Option<Tut>,
@@ -658,6 +684,7 @@ impl Game {
             ball: vec3(0.5, BR, 0.4),
             ball_vel: Vec3::ZERO,
             ball_rot: glam::Quat::IDENTITY,
+            spin_a: 0.0,
             ball_curve: 0.0,
             ball_free: false,
             holder: None,
@@ -683,6 +710,7 @@ impl Game {
             smoke_wisp: 0.0,
             splash: Vec::new(),
             game_time: 0.0,
+            kickoff: 0.0,
             clock: 0.0,
             phys_acc: 0.0,
             flight_t: 0.0,
@@ -701,6 +729,7 @@ impl Game {
             trail: Vec::new(),
             show_over: false,
             bounds: None,
+            grav: G,
             train: None,
             train_result: None,
             tut: None,
@@ -756,8 +785,27 @@ impl Game {
             0
         }
     }
+    /// A curveball's spin round the way it flies, `dt` of it: the ball turns, and so do its speed lines.
+    pub fn spin_seen(&mut self, v: Vec3, dt: f32) {
+        let w = SPIN_SEEN * self.ball_curve;
+        if let Some(ax) = v.try_normalize().filter(|_| w.abs() > 1e-3 && v.length() > 0.5) {
+            self.ball_rot = glam::Quat::from_axis_angle(ax, w * dt) * self.ball_rot;
+            self.spin_a = (self.spin_a + w * dt) % std::f32::consts::TAU;
+        }
+    }
+    /// How fast the ball is seen to turn, of what rolling at its speed would be: rolling on the ground all of
+    /// it, in the air far less (at a throw's speed, turning as if rolling blurs into a strobe).
+    pub fn spin_look(y: f32) -> f32 {
+        if y <= BR + 0.03 { 1.0 } else { 0.2 }
+    }
+    /// During the kick-off the ball waits in the first thrower's hand, not where the last match left it.
+    pub fn ball_to_thrower(&mut self) {
+        if !self.ball_free && matches!(self.state, State::Aim | State::CpuAim) {
+            self.ball = self.teams[self.turn].players[self.teams[self.turn].idx].hand();
+        }
+    }
     pub fn local_aiming(&self) -> bool {
-        self.state == State::Aim && self.my_players[self.turn][self.teams[self.turn].idx] && !self.tut.map_or(false, |t| t.hold())
+        self.kickoff <= 0.0 && self.state == State::Aim && self.my_players[self.turn][self.teams[self.turn].idx] && !self.tut.map_or(false, |t| t.hold())
     }
     pub fn can_drink(&self, t: usize) -> bool {
         self.state == State::Run && self.hitter == Some(t)
@@ -1019,7 +1067,7 @@ impl Game {
     pub fn begin_train(&mut self, k: Drill) {
         self.start_match(Mode::Cpu, 1);
         self.banners.clear();
-        self.train = Some(Train { kind: k, n: 0, hits: 0, rings: 0, t: 0.0, rt0: 0.0, pen: 0.0, clock: false, runs: Vec::new(), done: false });
+        self.train = Some(Train { kind: k, n: 0, hits: 0, rings: 0, curves: 0, pts: 0.0, t: 0.0, rt0: 0.0, pen: 0.0, clock: false, runs: Vec::new(), done: false });
         self.reset_game();
         match k {
             Drill::Throw => self.start_turn(0),
@@ -1041,7 +1089,7 @@ impl Game {
         let v = match tr.kind {
             Drill::Throw => {
                 let k = (tr.n + (self.state == State::Aim) as u32).clamp(1, DRILL_THROWS);
-                format!("Throw {k} of {DRILL_THROWS} · {} {}", tr.hits, if tr.hits == 1 { "hit" } else { "hits" })
+                format!("Throw {k} of {DRILL_THROWS} · {} {} · {} pts", tr.hits, if tr.hits == 1 { "hit" } else { "hits" }, tr.pts.round() as u32)
             }
             Drill::Drink => format!("{:.1} s{}", tr.t + tr.pen, if tr.pen > 0.0 { format!(" (+{} s)", tr.pen) } else { String::new() }),
             Drill::Run => {
@@ -1067,7 +1115,17 @@ impl Game {
         tr.done = true;
         tr.clock = false;
         let (v, note) = match tr.kind {
-            Drill::Throw => (tr.hits as f32, if tr.hits == 10 { "Ten out of ten.".to_string() } else if tr.rings > 0 { format!("{} of your throws got a ring bonus.", tr.rings) } else { "Let go while the ring is small for a bonus.".to_string() }),
+            Drill::Throw => {
+                let mut bonus = Vec::new();
+                if tr.rings > 0 {
+                    bonus.push(format!("{} ring bonus{}", tr.rings, if tr.rings == 1 { "" } else { "es" }));
+                }
+                if tr.curves > 0 {
+                    bonus.push(format!("{} curveball{}", tr.curves, if tr.curves == 1 { "" } else { "s" }));
+                }
+                let how = if bonus.is_empty() { "Let go while the ring is small, or spin it, to score more.".to_string() } else { bonus.join(", ") + "." };
+                (tr.pts.round(), format!("{} of {DRILL_THROWS} hit. {how}", tr.hits))
+            }
             Drill::Drink => (((tr.t + tr.pen) * 10.0).round() / 10.0, if tr.pen > 0.0 { format!("Includes +{} s for choking and spilling.", tr.pen) } else { "Not a drop spilled.".into() }),
             Drill::Run => {
                 let sum: f32 = tr.runs.iter().sum();
@@ -1092,7 +1150,10 @@ impl Game {
 
     fn start_turn(&mut self, t: usize) {
         if let Some(tr) = self.train.as_ref() {
-            if (tr.kind == Drill::Throw && t == 0) || (tr.kind == Drill::Run && t == 1) {
+            if tr.kind == Drill::Throw && t == 0 {
+                // every throw from the next spot on the line: left, middle, right
+                self.teams[t].idx = tr.n as usize % 3;
+            } else if tr.kind == Drill::Run && t == 1 {
                 self.teams[t].idx = 0;
             }
         }
@@ -1126,13 +1187,13 @@ impl Game {
         }
     }
 
-    fn range_for(v: f32, h0: f32, a: f32) -> f32 {
+    fn range_for(v: f32, h0: f32, a: f32, g: f32) -> f32 {
         let (mut x, mut y, mut vx, mut vy) = (0.0f32, h0, v * a.cos(), v * a.sin());
         let h = 1.0 / 120.0;
         for _ in 0..1500 {
             let sp = (vx * vx + vy * vy).sqrt();
             vx -= KD * sp * vx * h;
-            vy -= (G + KD * sp * vy) * h;
+            vy -= (g + KD * sp * vy) * h;
             x += vx * h;
             y += vy * h;
             if y <= BR {
@@ -1141,11 +1202,11 @@ impl Game {
         }
         x
     }
-    fn solve_speed(h0: f32, d: f32, a: f32) -> f32 {
+    fn solve_speed(h0: f32, d: f32, a: f32, g: f32) -> f32 {
         let (mut lo, mut hi) = (0.5f32, 40.0f32);
         for _ in 0..26 {
             let m = (lo + hi) / 2.0;
-            if Self::range_for(m, h0, a) < d {
+            if Self::range_for(m, h0, a, g) < d {
                 lo = m
             } else {
                 hi = m
@@ -1155,6 +1216,9 @@ impl Game {
     }
 
     pub fn launch(&mut self, t: usize, o: ThrowSpec) {
+        if self.kickoff > 0.0 {
+            return;
+        }
         let ti = self.teams[t].idx;
         self.teams[t].idx = (ti + 1) % 3;
         self.teams[t].throws += 1;
@@ -1162,7 +1226,7 @@ impl Game {
         self.ball = o.origin;
         let a = 0.5f32;
         let d = o.dist.max(1.2);
-        let v = Self::solve_speed(o.origin.y, d, a);
+        let v = Self::solve_speed(o.origin.y, d, a, self.grav);
         self.ball_vel = vec3(o.yaw.sin() * a.cos() * v, a.sin() * v, o.yaw.cos() * a.cos() * v);
         self.ball_curve = o.curve;
         self.phys_acc = 0.0;
@@ -1180,9 +1244,6 @@ impl Game {
         if let Some(tr) = self.train.as_mut() {
             if tr.kind == Drill::Throw && t == 0 {
                 tr.n += 1;
-                if o.ring > 0 {
-                    tr.rings += 1;
-                }
             }
         }
         if t == 0 {
@@ -1222,23 +1283,27 @@ impl Game {
     }
 
     // ---------- physics ----------
-    fn step_ball(&mut self, h: f32, can_hit: bool) -> &'static str {
-        let (mut p, mut v) = (self.ball, self.ball_vel);
+    // The steps below are shared with a screen's mirror (`proto`), which flies the server's ball on
+    // between snapshots, and its own throw ahead of them, with exactly the same code.
+
+    /// Through the air (drag, curve, gravity), a bounce, rolling to a stop. The bounce's impact, if any.
+    pub fn ball_motion(p: &mut Vec3, v: &mut Vec3, curve: &mut f32, h: f32, g: f32) -> Option<f32> {
         if p.y > BR + 0.004 {
             let sp = v.length();
             v.x -= KD * sp * v.x * h;
-            v.y -= (G + KD * sp * v.y) * h;
+            v.y -= (g + KD * sp * v.y) * h;
             v.z -= KD * sp * v.z * h;
-            if self.ball_curve != 0.0 {
+            if *curve != 0.0 {
                 let hs = (v.x * v.x + v.z * v.z).sqrt().max(1e-6);
                 let (vx, vz) = (v.x, v.z);
-                v.x += CURVE_A * self.ball_curve * (vz / hs) * h;
-                v.z -= CURVE_A * self.ball_curve * (vx / hs) * h;
+                v.x += CURVE_A * *curve * (vz / hs) * h;
+                v.z -= CURVE_A * *curve * (vx / hs) * h;
             }
         } else {
-            v.y -= G * h;
+            v.y -= g * h;
         }
-        p += v * h;
+        *p += *v * h;
+        let mut bounce = None;
         if p.y < BR {
             p.y = BR;
             if v.y < -0.9 {
@@ -1246,102 +1311,142 @@ impl Game {
                 v.y = imp * 0.42;
                 v.x *= 0.72;
                 v.z *= 0.72;
-                self.ball_curve *= 0.3;
-                self.sfx(Sfx::Bounce(imp / 4.0));
+                *curve *= 0.3;
+                bounce = Some(imp);
             } else {
                 v.y = 0.0;
             }
         }
-        let grounded = p.y <= BR + 1e-4 && v.y == 0.0;
-        let mut sp = (v.x * v.x + v.z * v.z).sqrt();
-        if grounded && sp > 0.0 {
-            let ns = (sp - (1.5 + 0.9 * sp) * h).max(0.0);
-            v.x *= ns / sp;
-            v.z *= ns / sp;
-            sp = ns;
-        }
-        let mut ret = "";
-        if can_hit && self.bottle_up && !self.bottle_falling {
-            let d = (p.x * p.x + p.z * p.z).sqrt();
-            if d < R + BR && p.y < H + BR * 0.4 && d > 1e-4 {
-                let (nx, nz) = (p.x / d, p.z / d);
-                let dot = v.x * nx + v.z * nz;
-                if dot < 0.0 {
-                    self.omega = -dot * (p.y.clamp(0.03, H) / HC) * 1.3;
-                    self.theta = 0.0;
-                    self.tip_dir = vec3(-nx, 0.0, -nz);
-                    self.bottle_falling = true;
-                    v.x -= 1.55 * dot * nx;
-                    v.z -= 1.55 * dot * nz;
-                    v.x *= 0.6;
-                    v.z *= 0.6;
-                    self.ball_curve = 0.0;
-                    p.x = nx * (R + BR + 0.001);
-                    p.z = nz * (R + BR + 0.001);
-                    self.sfx(Sfx::Touch(-dot / 4.0));
-                    ret = "touch";
-                }
+        if Self::grounded(*p, *v) {
+            let sp = (v.x * v.x + v.z * v.z).sqrt();
+            if sp > 0.0 {
+                let ns = (sp - (1.5 + 0.9 * sp) * h).max(0.0);
+                v.x *= ns / sp;
+                v.z *= ns / sp;
             }
         }
-        if ret.is_empty() && p.y < 0.25 + BR && p.z.abs() > LINE - 0.2 {
-            'outer: for ti in 0..2 {
-                for i in 0..3 {
-                    let b = self.teams[ti].beers[i];
-                    let n = if b > 0.0 { (b - 1e-6).ceil() as usize } else { 0 };
-                    for k in 0..n.min(4) {
-                        if self.knocked.iter().any(|(key, _)| *key == (ti, i, k)) {
-                            continue;
-                        }
-                        let cp = self.teams[ti].can_pos(i, k);
-                        let (dx, dz) = (p.x - cp[0], p.z - cp[1]);
-                        let d = (dx * dx + dz * dz).sqrt();
-                        if d < 0.033 + BR && d > 1e-4 {
-                            let (nx, nz) = (dx / d, dz / d);
-                            let dot = v.x * nx + v.z * nz;
-                            if dot < 0.0 {
-                                self.knocked.push(((ti, i, k), [-nx, -nz]));
-                                v.x -= 1.4 * dot * nx;
-                                v.z -= 1.4 * dot * nz;
-                                v.x *= 0.8;
-                                v.z *= 0.8;
-                                self.sfx(Sfx::CanHit);
-                                self.splash_at(vec3(cp[0], 0.12, cp[1]), 14);
-                                self.ball = p;
-                                self.ball_vel = v;
-                                // the Strafbier is for the beer's owner: knock over theirs and they drink one more
-                                self.judge(ti, Foul::Can);
-                                return "can";
-                            }
+        bounce
+    }
+    fn grounded(p: Vec3, v: Vec3) -> bool {
+        p.y <= BR + 1e-4 && v.y == 0.0
+    }
+    /// The ball against the standing bottle: knocked off it, and the bottle set going (ω, which way it
+    /// tips, how hard it was hit).
+    pub fn bottle_touch(p: &mut Vec3, v: &mut Vec3, curve: &mut f32) -> Option<(f32, Vec3, f32)> {
+        let d = (p.x * p.x + p.z * p.z).sqrt();
+        if !(d < R + BR && p.y < H + BR * 0.4 && d > 1e-4) {
+            return None;
+        }
+        let (nx, nz) = (p.x / d, p.z / d);
+        let dot = v.x * nx + v.z * nz;
+        if dot >= 0.0 {
+            return None;
+        }
+        let omega = -dot * (p.y.clamp(0.03, H) / HC) * 1.3;
+        v.x -= 1.55 * dot * nx;
+        v.z -= 1.55 * dot * nz;
+        v.x *= 0.6;
+        v.z *= 0.6;
+        *curve = 0.0;
+        p.x = nx * (R + BR + 0.001);
+        p.z = nz * (R + BR + 0.001);
+        Some((omega, vec3(-nx, 0.0, -nz), -dot))
+    }
+    /// The beer can the ball runs into, if any, and the ball knocked off it: (team, player, can, the way it falls).
+    pub fn can_touch(&self, p: Vec3, v: &mut Vec3) -> Option<((usize, usize, usize), [f32; 2])> {
+        if !(p.y < 0.25 + BR && p.z.abs() > LINE - 0.2) {
+            return None;
+        }
+        for ti in 0..2 {
+            for i in 0..3 {
+                let b = self.teams[ti].beers[i];
+                let n = if b > 0.0 { (b - 1e-6).ceil() as usize } else { 0 };
+                for k in 0..n.min(4) {
+                    if self.knocked.iter().any(|(key, _)| *key == (ti, i, k)) {
+                        continue;
+                    }
+                    let cp = self.teams[ti].can_pos(i, k);
+                    let (dx, dz) = (p.x - cp[0], p.z - cp[1]);
+                    let d = (dx * dx + dz * dz).sqrt();
+                    if d < 0.033 + BR && d > 1e-4 {
+                        let (nx, nz) = (dx / d, dz / d);
+                        let dot = v.x * nx + v.z * nz;
+                        if dot < 0.0 {
+                            v.x -= 1.4 * dot * nx;
+                            v.z -= 1.4 * dot * nz;
+                            v.x *= 0.8;
+                            v.z *= 0.8;
+                            return Some(((ti, i, k), [-nx, -nz]));
                         }
                     }
                 }
-                let _ = &mut ret;
-                continue 'outer;
             }
         }
-        if sp > 0.01 {
-            let ax = vec3(v.z, 0.0, -v.x).normalize();
-            self.ball_rot = glam::Quat::from_axis_angle(ax, sp * h / BR) * self.ball_rot;
-        }
-        if let Some((bx, bz)) = self.bounds {
-            // walls and railings send the ball back
+        None
+    }
+    /// Walls and railings send the ball back; how hard, if they did.
+    pub fn wall_bounce(p: &mut Vec3, v: &mut Vec3, curve: &mut f32, bounds: Option<(f32, f32)>) -> Option<f32> {
+        let mut hit = None;
+        if let Some((bx, bz)) = bounds {
             let (lx, lz) = (bx - BR, bz - BR);
             if (p.x > lx && v.x > 0.0) || (p.x < -lx && v.x < 0.0) {
                 p.x = p.x.clamp(-lx, lx);
                 v.x *= -0.5;
-                self.ball_curve = 0.0;
-                self.sfx(Sfx::Bounce(v.x.abs() / 3.0));
+                *curve = 0.0;
+                hit = Some(v.x.abs());
             }
             if (p.z > lz && v.z > 0.0) || (p.z < -lz && v.z < 0.0) {
                 p.z = p.z.clamp(-lz, lz);
                 v.z *= -0.5;
-                self.ball_curve = 0.0;
-                self.sfx(Sfx::Bounce(v.z.abs() / 3.0));
+                *curve = 0.0;
+                hit = Some(v.z.abs());
             }
         }
         if (p.x * p.x + p.z * p.z).sqrt() > 24.0 {
             v.x = 0.0;
             v.z = 0.0;
+        }
+        hit
+    }
+
+    fn step_ball(&mut self, h: f32, can_hit: bool) -> &'static str {
+        let (mut p, mut v) = (self.ball, self.ball_vel);
+        if let Some(imp) = Self::ball_motion(&mut p, &mut v, &mut self.ball_curve, h, self.grav) {
+            self.sfx(Sfx::Bounce(imp / 4.0));
+        }
+        let grounded = Self::grounded(p, v);
+        let sp = (v.x * v.x + v.z * v.z).sqrt();
+        let mut ret = "";
+        if can_hit && self.bottle_up && !self.bottle_falling {
+            if let Some((omega, tip, hard)) = Self::bottle_touch(&mut p, &mut v, &mut self.ball_curve) {
+                self.omega = omega;
+                self.theta = 0.0;
+                self.tip_dir = tip;
+                self.bottle_falling = true;
+                self.sfx(Sfx::Touch(hard / 4.0));
+                ret = "touch";
+            }
+        }
+        if ret.is_empty() {
+            if let Some((key, dir)) = self.can_touch(p, &mut v) {
+                self.knocked.push((key, dir));
+                self.sfx(Sfx::CanHit);
+                let cp = self.teams[key.0].can_pos(key.1, key.2);
+                self.splash_at(vec3(cp[0], 0.12, cp[1]), 14);
+                self.ball = p;
+                self.ball_vel = v;
+                // the Strafbier is for the beer's owner: knock over theirs and they drink one more
+                self.judge(key.0, Foul::Can);
+                return "can";
+            }
+        }
+        if sp > 0.01 {
+            let ax = vec3(v.z, 0.0, -v.x).normalize();
+            self.ball_rot = glam::Quat::from_axis_angle(ax, sp * h / BR * Self::spin_look(p.y)) * self.ball_rot;
+        }
+        self.spin_seen(v, h);
+        if let Some(w) = Self::wall_bounce(&mut p, &mut v, &mut self.ball_curve, self.bounds) {
+            self.sfx(Sfx::Bounce(w / 3.0));
         }
         self.ball = p;
         self.ball_vel = v;
@@ -1355,39 +1460,57 @@ impl Game {
         }
     }
 
+    /// The bottle tipping (θ, ω): whether it fell past the point of no return this step, and the bang
+    /// of it landing, if it did.
+    pub fn bottle_motion(theta: &mut f32, omega: &mut f32, falling: &mut bool, h: f32, g: f32) -> Option<f32> {
+        if !*falling {
+            return None;
+        }
+        *omega += kb(g) * (HC * theta.sin() - R * theta.cos()) * h;
+        *theta += *omega * h;
+        if *theta <= 0.0 {
+            *theta = 0.0;
+            if *omega < 0.0 {
+                *omega = -*omega * 0.3;
+                if *omega < 0.35 {
+                    *omega = 0.0;
+                    *falling = false;
+                }
+            }
+        }
+        let half = std::f32::consts::FRAC_PI_2;
+        let mut bang = None;
+        if *theta >= half {
+            *theta = half;
+            if *omega > 1.5 {
+                bang = Some(*omega);
+                *omega = -*omega * 0.22;
+            } else {
+                *omega = 0.0;
+                *falling = false;
+            }
+        }
+        bang
+    }
+    pub fn bottle_past_tipping(theta: f32) -> bool {
+        theta > crit()
+    }
+
     fn step_bottle(&mut self, h: f32) -> bool {
         if !self.bottle_falling {
             return false;
         }
         let mut ev = false;
-        self.omega += kb() * (HC * self.theta.sin() - R * self.theta.cos()) * h;
-        self.theta += self.omega * h;
-        if !self.toppled && self.theta > crit() {
+        let (mut th, mut om, mut fa) = (self.theta, self.omega, self.bottle_falling);
+        let bang = Self::bottle_motion(&mut th, &mut om, &mut fa, h, self.grav);
+        (self.theta, self.omega, self.bottle_falling) = (th, om, fa);
+        if !self.toppled && Self::bottle_past_tipping(th) {
             self.toppled = true;
             self.bottle_up = false;
             ev = true;
         }
-        if self.theta <= 0.0 {
-            self.theta = 0.0;
-            if self.omega < 0.0 {
-                self.omega = -self.omega * 0.3;
-                if self.omega < 0.35 {
-                    self.omega = 0.0;
-                    self.bottle_falling = false;
-                }
-            }
-        }
-        let half = std::f32::consts::FRAC_PI_2;
-        if self.theta >= half {
-            self.theta = half;
-            if self.omega > 1.5 {
-                let o = self.omega;
-                self.sfx(Sfx::Bottle(o / 8.0));
-                self.omega = -self.omega * 0.22;
-            } else {
-                self.omega = 0.0;
-                self.bottle_falling = false;
-            }
+        if let Some(o) = bang {
+            self.sfx(Sfx::Bottle(o / 8.0));
         }
         ev
     }
@@ -1398,16 +1521,26 @@ impl Game {
             // throwing drill: count it, stand the bottle back up, next throw
             let tr = self.train.as_mut().unwrap();
             tr.hits += 1;
-            let hits = tr.hits;
             self.state = State::Stopped;
             let mut lb = Vec::new();
+            let mut mult = 1.0;
             if self.throw_ring > 0 {
+                mult *= RING_M[self.throw_ring as usize];
+                tr.rings += 1;
                 lb.push(RING_L[self.throw_ring as usize].to_string());
             }
-            if self.throw_curve != 0.0 {
+            if self.throw_curve.abs() >= CURVE_MIN {
+                mult *= 1.2;
+                tr.curves += 1;
                 lb.push("Curveball".into());
             }
-            let sub = if lb.is_empty() { format!("{hits} down") } else { lb.join(" · ") };
+            let pts = DRILL_HIT_PTS * mult;
+            tr.pts += pts;
+            if mult > 1.001 {
+                lb.push(format!("×{}", (mult * 100.0f32).round() / 100.0));
+            }
+            lb.push(format!("+{}", pts.round() as u32));
+            let sub = lb.join(" · ");
             self.banner("HIT!", sub, 1.2);
             self.sfx(Sfx::Hit);
             self.wait(1.5, Act::TrainNext);
@@ -1428,7 +1561,7 @@ impl Game {
             mult *= RING_M[self.throw_ring as usize];
             labels.push(RING_L[self.throw_ring as usize].into());
         }
-        if self.throw_curve != 0.0 {
+        if self.throw_curve.abs() >= CURVE_MIN {
             mult *= 1.2;
             labels.push("Curveball".into());
         }
@@ -1436,7 +1569,7 @@ impl Game {
             labels.push(format!("×{} flow", (mult * 100.0f32).round() / 100.0));
         }
         let ri2 = if self.train.is_some() { None } else { self.teams[runners].runner2_idx() };
-        self.stat(StatEv::Hit { team: hit, ring: self.throw_ring, curve: self.throw_curve != 0.0 });
+        self.stat(StatEv::Hit { team: hit, ring: self.throw_ring, curve: self.throw_curve.abs() >= CURVE_MIN });
         self.tut_if(if hit == 0 { Tut::Drink } else { Tut::Run });
         if let Some(tr) = self.train.as_mut() {
             if tr.kind == Drill::Run {
@@ -1485,7 +1618,7 @@ impl Game {
         self.state = State::Run;
         self.sfx(Sfx::Hit);
         let _ = labels;
-        self.announce(Ev::Hit(hit, self.throw_ring, self.throw_curve != 0.0));
+        self.announce(Ev::Hit(hit, self.throw_ring, self.throw_curve.abs() >= CURVE_MIN));
     }
 
     fn move_toward(p: &mut Person, tx: f32, tz: f32, speed: f32, dt: f32, steps: &mut bool) -> f32 {
@@ -1775,6 +1908,12 @@ impl Game {
         self.wait(1.1, Act::StartTurn(if self.practice() { t0 } else { 1 - t0 }));
     }
 
+    /// End the match now, `winner` winning (debug `end:T`).
+    pub fn force_end(&mut self, winner: usize) {
+        if !matches!(self.state, State::Over | State::Menu) {
+            self.end_game(winner.min(1));
+        }
+    }
     fn end_game(&mut self, winner: usize) {
         if self.train.is_some() {
             self.train_finish();
@@ -2028,35 +2167,52 @@ impl Game {
 
     fn update_smoke(&mut self, dt: f32, mouth: Vec3, tip: Vec3) {
         let far = self.mode == Mode::Demo;
-        let (s, o) = if far { (1.9, 1.35) } else { (1.0, 1.0) };
+        let (s, o) = if far { (1.6, 1.3) } else { (1.0, 1.0) };
         if self.referee.anim.exhale() {
+            // breathed out: a jet from the mouth, fast at first, slowing as it mixes into the air and spreads
             self.smoke_next -= dt;
-            if self.smoke_next <= 0.0 {
-                self.smoke_next = 0.09;
+            while self.smoke_next <= 0.0 {
+                self.smoke_next += 0.035;
+                let into = (self.referee.anim.smoke_t % 4.2 - 1.3) / 1.4;
+                // strongest at the start of the breath, a trickle at its end
+                let push = 1.05 * (1.0 - into).max(0.15);
                 let f = self.referee.yaw;
-                let v = vec3(f.sin() * 0.3 + (self.rng.f() - 0.5) * 0.12, 0.38 + self.rng.f() * 0.14, f.cos() * 0.3 + (self.rng.f() - 0.5) * 0.12);
-                self.puff(mouth, v, 2.2, 0.05 * s, 0.42 * s, (0.55f32 * o).min(0.8));
+                let (r1, r2, r3) = (self.rng.f() - 0.5, self.rng.f() - 0.5, self.rng.f());
+                let v = vec3(f.sin() * push + r1 * 0.22, -0.08 + r3 * 0.12, f.cos() * push + r2 * 0.22);
+                let life = 2.6 + self.rng.f() * 1.2;
+                let s1 = (0.5 + self.rng.f() * 0.25) * s;
+                self.puff(mouth, v, life, 0.035 * s, s1, (0.42f32 * o).min(0.7), false);
             }
         }
+        // from the tip: a thin thread that rises straight, then starts to curl
         self.smoke_wisp -= dt;
-        if self.smoke_wisp <= 0.0 {
-            self.smoke_wisp = 0.32;
-            let v = vec3((self.rng.f() - 0.5) * 0.05, 0.24, (self.rng.f() - 0.5) * 0.05);
-            self.puff(tip, v, 1.8, 0.02 * s, 0.14 * s, (0.3f32 * o).min(0.6));
+        while self.smoke_wisp <= 0.0 {
+            self.smoke_wisp += 0.07;
+            let v = vec3((self.rng.f() - 0.5) * 0.02, 0.16 + self.rng.f() * 0.05, (self.rng.f() - 0.5) * 0.02);
+            let (life, s1) = (2.2 + self.rng.f() * 0.6, (0.13 + self.rng.f() * 0.06) * s);
+            self.puff(tip, v, life, 0.012 * s, s1, (0.32f32 * o).min(0.55), true);
         }
-        let clock = self.clock;
+        // a light breeze, slowly turning
+        let c = self.clock;
+        let wind = vec3((c * 0.13).sin() * 0.08 + 0.06, 0.0, (c * 0.09).cos() * 0.07);
         for p in self.smoke.iter_mut() {
             p.life -= dt;
-            p.vel *= 1.0 - 0.9 * dt;
-            p.vel.y += 0.05 * dt;
-            p.pos += p.vel * dt;
-            p.pos.x += (clock * 0.7 + p.max).sin() * 0.03 * dt;
+            let age = 1.0 - p.life / p.max;
+            // the air slows a jet quickly; what's left drifts with the breeze, warm smoke rising a little
+            p.vel += (wind - p.vel) * (1.0 - (-2.2 * dt).exp());
+            p.vel.y += if p.tip { 0.12 } else { 0.07 } * dt;
+            // eddies: the thread from the tip curls more the higher it gets, a breath's cloud rolls
+            let ph = p.seed * 40.0;
+            let swirl = if p.tip { 0.05 + 0.4 * age } else { 0.12 };
+            let e = vec3((c * 1.7 + p.pos.y * 9.0 + ph).sin(), (c * 1.3 + ph).sin() * 0.3, (c * 1.9 + p.pos.y * 7.0 + ph * 1.3).cos()) * swirl;
+            p.pos += (p.vel + e) * dt;
         }
         self.smoke.retain(|p| p.life > 0.0);
     }
-    fn puff(&mut self, at: Vec3, v: Vec3, life: f32, s0: f32, s1: f32, o: f32) {
-        if self.smoke.len() < 40 {
-            self.smoke.push(Smoke { pos: at, vel: v, life, max: life, s0, s1, o });
+    fn puff(&mut self, at: Vec3, v: Vec3, life: f32, s0: f32, s1: f32, o: f32, tip: bool) {
+        if self.smoke.len() < 140 {
+            let seed = self.rng.f();
+            self.smoke.push(Smoke { pos: at, vel: v, life, max: life, s0, s1, o, seed, tip });
         }
     }
     pub(crate) fn splash_at(&mut self, at: Vec3, n: usize) {
@@ -2577,6 +2733,13 @@ impl Game {
             return;
         }
         self.clock += dt;
+        if self.kickoff > 0.0 {
+            // the kick-off: everyone's in place, nothing happens yet
+            self.kickoff = (self.kickoff - dt).max(0.0);
+            self.ball_to_thrower();
+            self.mirror_anim(dt, ref_mouth, ref_tip);
+            return;
+        }
         self.game_time += dt;
         if let Some(tr) = self.train.as_mut() {
             if tr.clock && !tr.done {
@@ -2678,7 +2841,7 @@ impl Game {
         self.update_smoke(dt, ref_mouth, ref_tip);
         for s in self.splash.iter_mut() {
             s.life -= dt;
-            s.vel.y -= G * dt;
+            s.vel.y -= self.grav * dt;
             s.pos += s.vel * dt;
             if s.pos.y < 0.01 {
                 s.pos.y = 0.01;
@@ -2698,7 +2861,7 @@ impl Game {
         self.update_smoke(dt, ref_mouth, ref_tip);
         for s in self.splash.iter_mut() {
             s.life -= dt;
-            s.vel.y -= G * dt;
+            s.vel.y -= self.grav * dt;
             s.pos += s.vel * dt;
             if s.pos.y < 0.01 {
                 s.pos.y = 0.01;
@@ -2726,6 +2889,24 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// With other gravity a throw still lands where it was aimed, only slower and hanging longer in the air.
+    #[test]
+    fn low_gravity_throw_lands_where_aimed_and_hangs() {
+        let low = G / 6.0;
+        let flight = |g: f32| {
+            let v = Game::solve_speed(1.4, 11.0, 0.5, g);
+            let (mut p, mut vel, mut c, mut t) = (vec3(0.0, 1.4, 0.0), vec3(0.0, 0.5f32.sin() * v, 0.5f32.cos() * v), 0.0, 0.0);
+            while p.y > BR + 0.004 || t == 0.0 {
+                Game::ball_motion(&mut p, &mut vel, &mut c, STEP, g);
+                t += STEP;
+            }
+            (v, p.z, t)
+        };
+        let (v_e, z_e, t_e) = flight(G);
+        let (v_m, z_m, t_m) = flight(low);
+        assert!((z_e - 11.0).abs() < 0.15 && (z_m - 11.0).abs() < 0.15, "{z_e} {z_m}");
+        assert!(v_m < v_e * 0.5 && t_m > t_e * 2.0, "{v_e} {v_m} {t_e} {t_m}");
+    }
     /// A computer-vs-computer match has to end on its own.
     #[test]
     fn demo_match_finishes() {
@@ -2766,7 +2947,8 @@ mod tests {
             step(&mut g, 1.0);
         }
         let r = g.train_result.clone().expect("throw drill result");
-        assert!(r.1 >= 9.0, "hits {}", r.1);
+        // from all three spots on the line, each hit an Excellent: ×1.5
+        assert!(r.1 >= 9.0 * DRILL_HIT_PTS * 1.5 && r.1 <= DRILL_MAX_PTS, "points {}", r.1);
         // drinking: hold, breathe, hold again
         let mut g = Game::new(6);
         g.begin_train(Drill::Drink);
@@ -2788,7 +2970,7 @@ mod tests {
         let mut g = Game::new(8);
         g.begin_train(Drill::Run);
         let mut f = Foot::L;
-        for _ in 0..4000 {
+        for _ in 0..1500 {
             if g.train_result.is_some() {
                 break;
             }

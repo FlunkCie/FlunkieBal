@@ -27,6 +27,8 @@ png = "0.18"
 tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 # tungstenite leaves the choice of crypto to us; without one, every wss:// connection panics
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# the sound bank (assets/sounds.mp3); the browser decodes it itself
+symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 
 # the desktop: sound through the system, emoji from the system's fonts
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
@@ -45,7 +47,7 @@ ndk = { version = "0.9", features = ["audio", "api-level-26"] }
 wgpu = { version = "30", default-features = false, features = ["webgl", "webgpu", "wgsl"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window","Document","HtmlCanvasElement","Element","Storage","AudioContext","AudioContextState","OscillatorNode","GainNode","AudioParam","AudioDestinationNode","AudioNode","AudioBuffer","AudioBufferSourceNode","BiquadFilterNode","BiquadFilterType","OscillatorType","AudioScheduledSourceNode","StereoPannerNode","ConvolverNode","DynamicsCompressorNode","EventTarget","BaseAudioContext","Performance","console","SpeechSynthesis","SpeechSynthesisUtterance","SpeechSynthesisVoice","Navigator","WebSocket","MessageEvent","CloseEvent","BinaryType"] }
+web-sys = { version = "0.3", features = ["Window","Document","HtmlCanvasElement","Element","Storage","AudioContext","AudioContextState","OscillatorNode","GainNode","AudioParam","AudioDestinationNode","AudioNode","AudioBuffer","AudioBufferSourceNode","BiquadFilterNode","BiquadFilterType","OscillatorType","AudioScheduledSourceNode","StereoPannerNode","ConvolverNode","DynamicsCompressorNode","EventTarget","BaseAudioContext","OfflineAudioContext","Performance","console","SpeechSynthesis","SpeechSynthesisUtterance","SpeechSynthesisVoice","Navigator","WebSocket","MessageEvent","CloseEvent","BinaryType"] }
 console_error_panic_hook = "0.1"
 js-sys = "0.3"
 

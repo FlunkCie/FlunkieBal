@@ -55,3 +55,8 @@ fn fs_up(i: BOut) -> @location(0) vec4<f32> {
   c = c + textureSampleLevel(src, smp, i.uv + vec2<f32>(-p.x, p.y), 0.0).rgb * 0.0625;
   return vec4<f32>(c, 1.0);
 }
+/// A plain copy (the frame kept for a transition: see blit's `prev_tex`).
+@fragment
+fn fs_copy(i: BOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(textureSampleLevel(src, smp, i.uv, 0.0).rgb, 1.0);
+}

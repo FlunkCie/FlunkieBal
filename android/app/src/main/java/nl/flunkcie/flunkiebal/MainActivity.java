@@ -29,6 +29,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -73,6 +74,7 @@ public class MainActivity extends NativeActivity {
         tts = new TextToSpeech(this, status -> ttsReady = status == TextToSpeech.SUCCESS);
         watchKeyboard();
         opened(getIntent());
+        bg.execute(() -> Notes.updated(getApplicationContext()));
     }
 
     @Override
@@ -115,21 +117,62 @@ public class MainActivity extends NativeActivity {
         bg.execute(() -> Notes.account(getApplicationContext(), url, code, secret, on));
     }
 
-    /** Android 13 and up ask the player before an app may show notifications; once is enough. */
-    public void askNotify() {
-        if (Build.VERSION.SDK_INT < 33) return;
+    private static final String POST = "android.permission.POST_NOTIFICATIONS";
+
+    /**
+     * Whether notifications can be shown: "granted"; "ask" (Android 13 and up, the player can still be
+     * asked); "blocked" (turned down for good, or switched off in the phone's settings: only there can
+     * they be turned on again).
+     */
+    public String notifyState() {
+        android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
+        if (nm != null && nm.areNotificationsEnabled()) {
+            android.app.NotificationChannel ch = nm.getNotificationChannel(Notes.CH_FRIENDS);
+            return ch != null && ch.getImportance() == android.app.NotificationManager.IMPORTANCE_NONE ? "blocked" : "granted";
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(POST) != PackageManager.PERMISSION_GRANTED
+                && (!Notes.prefs(this).getBoolean("asked", false) || shouldShowRequestPermissionRationale(POST))) {
+            return "ask";
+        }
+        return "blocked";
+    }
+
+    /**
+     * Ask for notifications. By itself (`tapped` false) the game asks once, ever; the player switching
+     * them on asks again, or opens the phone's notification settings for the game when asking can't.
+     */
+    public void askNotify(boolean tapped) {
         ui.post(() -> {
-            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED) return;
-            android.content.SharedPreferences p = Notes.prefs(this);
-            if (p.getBoolean("asked", false)) return;
-            p.edit().putBoolean("asked", true).apply();
-            requestPermissions(new String[] { "android.permission.POST_NOTIFICATIONS" }, 1);
+            String st = notifyState();
+            if (st.equals("ask")) {
+                if (!tapped && Notes.prefs(this).getBoolean("asked", false)) return;
+                requestPermissions(new String[] { POST }, 1);
+            } else if (st.equals("blocked") && tapped) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+                } catch (Exception e) {
+                    Log.w(TAG, "notification settings", e);
+                }
+            }
         });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(code, perms, res);
+        // an empty answer: the dialog was interrupted, not answered; it may come again
+        if (res.length > 0) Notes.prefs(this).edit().putBoolean("asked", true).apply();
+        Log.i(TAG, "notifications: " + notifyState());
     }
 
     /** A note that came in on the game's connection (maybe from its socket's thread, in the background). */
     public void note(long id, int kind, String from, String name, String text, String room) {
-        Notes.offer(getApplicationContext(), id, kind, from, name, text, room, looking);
+        Notes.offer(getApplicationContext(), id, kind, from, name, text, room, looking, false);
+    }
+
+    /** The server's newest build, as it came in on the game's connection (from its socket's thread). */
+    public void latest(int build) {
+        bg.execute(() -> Notes.newBuild(getApplicationContext(), build));
     }
 
     public String takeOpen() {
@@ -139,9 +182,43 @@ public class MainActivity extends NativeActivity {
     }
 
     // ---------- updating ----------
-    /** Download the newest APK into a PackageInstaller session; the system then asks the player. */
-    public void update(String url) {
+    /** The installer's confirmation, while it waits for the player (tapping UPDATE again brings it back). */
+    private volatile Intent confirm = null;
+
+    /**
+     * The server names `build` as the newest: find out whether the APK at `url` is likely newer than this
+     * app (see Updates.offered), for updateState: "check" while looking, then "" or "stale".
+     */
+    public void updateCheck(String url, int build) {
+        Notes.prefs(this).edit().putString("apk", url).apply();
+        if (!update.isEmpty() && !update.equals("stale")) return;
+        update = "check";
+        bg.execute(() -> {
+            Context c = getApplicationContext();
+            // an APK left from an update that's been installed since
+            java.io.File f = Updates.file(c);
+            if (f.exists() && Updates.build(c, f) <= Updates.mine(c)) f.delete();
+            boolean newer = Updates.offered(c, url, build);
+            if (update.equals("check")) update = newer ? "" : "stale";
+        });
+    }
+
+    /**
+     * Get build `build` from `url` and hand it to the system's installer, which asks the player. The APK
+     * is downloaded past every cache and checked first: one that's no newer than this app is never
+     * installed ("stale"). One that is stays until it's installed, so trying again needs no new download.
+     */
+    public void update(String url, int build) {
         if (update.startsWith("get:")) return;
+        Intent waiting = confirm;
+        if (update.equals("install") && waiting != null) {
+            try {
+                startActivity(waiting.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return;
+            } catch (Exception e) {
+                confirm = null;
+            }
+        }
         if (!getPackageManager().canRequestPackageInstalls()) {
             update = "err:allow FlunkieBal to install apps, then tap again";
             ui.post(() -> {
@@ -155,27 +232,54 @@ public class MainActivity extends NativeActivity {
         }
         update = "get:0";
         new Thread(() -> {
+            Context c = getApplicationContext();
             PackageInstaller pi = getPackageManager().getPackageInstaller();
             int sid = -1;
             try {
-                java.net.HttpURLConnection h = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                h.setConnectTimeout(15000);
-                h.setReadTimeout(30000);
-                if (h.getResponseCode() != 200) throw new java.io.IOException("the download said " + h.getResponseCode());
-                long len = h.getContentLengthLong();
+                java.io.File f = Updates.file(c);
+                int mine = Updates.mine(c);
+                int got = Updates.build(c, f);
+                if (got <= mine) {
+                    java.io.File part = new java.io.File(c.getCacheDir(), "update.part");
+                    java.net.HttpURLConnection h = (java.net.HttpURLConnection) new java.net.URL(Updates.fresh(url, build)).openConnection();
+                    h.setUseCaches(false);
+                    h.setRequestProperty("Cache-Control", "no-cache");
+                    h.setConnectTimeout(15000);
+                    h.setReadTimeout(30000);
+                    if (h.getResponseCode() != 200) throw new java.io.IOException("the download said " + h.getResponseCode());
+                    String tag = Updates.tag(h);
+                    long len = h.getContentLengthLong();
+                    try (java.io.InputStream in = h.getInputStream(); java.io.OutputStream out = new java.io.FileOutputStream(part)) {
+                        byte[] buf = new byte[65536];
+                        long n = 0;
+                        for (int k; (k = in.read(buf)) > 0; ) {
+                            out.write(buf, 0, k);
+                            n += k;
+                            if (len > 0) update = "get:" + Math.min(99, n * 100 / len);
+                        }
+                    }
+                    if (!part.renameTo(f)) throw new java.io.IOException("no room for the download");
+                    got = Updates.build(c, f);
+                    if (got < 0) {
+                        f.delete();
+                        throw new java.io.IOException("the download was damaged, tap to try again");
+                    }
+                    if (got <= mine) {
+                        f.delete();
+                        Updates.stale(c, build, tag);
+                        update = "stale";
+                        return;
+                    }
+                }
+                Log.i(TAG, "update: installing build " + got);
                 PackageInstaller.SessionParams sp = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
                 sp.setAppPackageName(getPackageName());
-                if (len > 0) sp.setSize(len);
+                sp.setSize(f.length());
                 sid = pi.createSession(sp);
                 try (PackageInstaller.Session s = pi.openSession(sid)) {
-                    try (java.io.InputStream in = h.getInputStream(); java.io.OutputStream out = s.openWrite("flunkiebal.apk", 0, len > 0 ? len : -1)) {
+                    try (java.io.InputStream in = new java.io.FileInputStream(f); java.io.OutputStream out = s.openWrite("flunkiebal.apk", 0, f.length())) {
                         byte[] buf = new byte[65536];
-                        long got = 0;
-                        for (int n; (n = in.read(buf)) > 0; ) {
-                            out.write(buf, 0, n);
-                            got += n;
-                            if (len > 0) update = "get:" + (got * 100 / len);
-                        }
+                        for (int k; (k = in.read(buf)) > 0; ) out.write(buf, 0, k);
                         s.fsync(out);
                     }
                     // the answer comes back to this activity (opened → installed)
@@ -199,20 +303,32 @@ public class MainActivity extends NativeActivity {
     private void installed(Intent i) {
         int st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (confirm != null) {
+            Intent c = i.getParcelableExtra(Intent.EXTRA_INTENT);
+            confirm = c;
+            update = "install";
+            if (c != null) {
                 try {
-                    startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    startActivity(c.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 } catch (Exception e) {
+                    confirm = null;
                     update = "err:" + e.getMessage();
                 }
             }
-        } else if (st != PackageInstaller.STATUS_SUCCESS) {
+        } else if (st == PackageInstaller.STATUS_SUCCESS) {
+            confirm = null;
+            update = "done";
+        } else {
+            confirm = null;
             String m = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
             update = "err:" + (st == PackageInstaller.STATUS_FAILURE_ABORTED ? "cancelled" : m == null ? "the installer said no" : m);
         }
     }
 
+    /**
+     * How the update is going: "" (not started), "check" (looking whether the published APK is new),
+     * "stale" (it isn't yet), "get:<percent>", "install" (the installer waits for the player), "done",
+     * "err:<why>".
+     */
     public String updateState() {
         return update;
     }
@@ -304,6 +420,17 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /** A web page, in the browser (the FlunkCie's site). */
+    public void openUrl(String url) {
+        ui.post(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception e) {
+                Log.w(TAG, "openUrl", e);
+            }
+        });
+    }
+
     /** The share sheet (an invite link to a room). */
     public void shareText(String text) {
         ui.post(() -> {
@@ -318,12 +445,52 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    // ---------- profile picture ----------
+    private static final int PICK_PIC = 7301;
+    private volatile String picked;
+
+    /** Pick an image for the profile picture: the game asks `takePic` until it's there. */
+    public void pickPic() {
+        ui.post(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                i.setType("image/*");
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                startActivityForResult(Intent.createChooser(i, "Profile picture"), PICK_PIC);
+            } catch (Exception e) {
+                Log.w(TAG, "pickPic", e);
+            }
+        });
+    }
+
+    /** The picked picture, once (`Pics.load`: a base64 PNG), or null. */
+    public String takePic() {
+        String p = picked;
+        picked = null;
+        return p;
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != PICK_PIC || res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        new Thread(() -> {
+            try {
+                picked = Pics.load(this, uri);
+            } catch (Exception e) {
+                Log.w(TAG, "profile picture", e);
+            }
+        }).start();
+    }
+
     public void leave() {
         ui.post(() -> moveTaskToBack(true));
     }
 
     // ---------- typing ----------
-    // The game draws the text field itself (src/ui.rs: typing_bar), just above the keyboard. What's typed
+    // The game draws the text field itself (src/ui.rs: text_field, typing_sync), moving the whole screen up
+    // until the field is just above the keyboard. What's typed
     // goes into this EditText, which nobody sees: it has the keyboard's input connection, the game reads
     // it every frame (textState). Keys the keyboard sends as key presses (backspace, enter on some
     // keyboards) land in the game's input queue instead; it hands them back here (textKey, textInsert).
@@ -331,11 +498,14 @@ public class MainActivity extends NativeActivity {
     private volatile String typerField = null;
     private volatile String typerText = "";
     private volatile int typerSel = 0;
-    /** 0 typing, 1 finished, 2 finished with the keyboard's enter/send/done */
+    /** 0 typing, 1 finished, 2 finished with the keyboard's enter/done, 3 a chat message sent (still typing) */
     private volatile int typerEnd = 0;
     /** The keyboard's height in pixels; -1 where Android doesn't say (before 11). */
     private volatile int imeHeight = Build.VERSION.SDK_INT >= 30 ? 0 : -1;
     private boolean imeShown = false;
+    /** The keyboard has been up for the field being typed in now: only then does it going away finish the
+     *  field (the last field's keyboard still closing must not end a new one opened right after). */
+    private volatile boolean imeSeen = false;
 
     /** Start typing into this field (see configure), with its text so far. */
     public void startText(String field, String current) {
@@ -343,6 +513,7 @@ public class MainActivity extends NativeActivity {
         typerText = current;
         typerSel = current.length();
         typerEnd = 0;
+        imeSeen = false;
         ui.post(() -> {
             EditText ed = typer();
             configure(ed, field);
@@ -350,11 +521,33 @@ public class MainActivity extends NativeActivity {
             ed.setSelection(ed.getText().length());
             ed.requestFocus();
             InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (im != null) {
-                im.restartInput(ed);
-                im.showSoftInput(ed, InputMethodManager.SHOW_IMPLICIT);
-            }
+            if (im != null) im.restartInput(ed);
+            showKeyboard(ed, field, 0);
         });
+    }
+
+    /** Ask for the keyboard until it's there: a field just added (not laid out yet), or the window busy with
+     *  the last keyboard going away, can turn the first request down without a word. */
+    private void showKeyboard(EditText ed, String field, int tries) {
+        if (!field.equals(typerField) || typerEnd != 0) return;
+        if (!ed.hasFocus()) ed.requestFocus();
+        InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        boolean ok = im != null && im.showSoftInput(ed, 0);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) c.show(WindowInsets.Type.ime());
+        }
+        if (tries >= 8) return;
+        ui.postDelayed(() -> {
+            boolean up;
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsets wi = getWindow().getDecorView().getRootWindowInsets();
+                up = wi != null && wi.isVisible(WindowInsets.Type.ime());
+            } else {
+                up = ok;
+            }
+            if (!up) showKeyboard(ed, field, tries + 1);
+        }, 100L + 60L * tries);
     }
 
     /** The game is done with the field (its own DONE, or a tap elsewhere). */
@@ -364,13 +557,29 @@ public class MainActivity extends NativeActivity {
     }
 
     /** "field\u001fselection\u001fend\u001ftext" while a field is being typed in (end: see typerEnd), null otherwise.
-     *  A finished field is reported once more, then forgotten. */
+     *  A finished field is reported once more, then forgotten. A chat message sent with the keyboard (end 3)
+     *  is reported once with its text, and the field starts again empty, the keyboard still up. */
     public String textState() {
         String f = typerField;
         if (f == null) return null;
         int end = typerEnd;
-        if (end != 0) typerField = null;
-        return f + "\u001f" + typerSel + "\u001f" + end + "\u001f" + typerText;
+        String s = f + "\u001f" + typerSel + "\u001f" + end + "\u001f" + typerText;
+        if (end == 3) {
+            typerEnd = 0;
+            textClear();
+        } else if (end != 0) {
+            typerField = null;
+        }
+        return s;
+    }
+
+    /** Empty the field, keeping the keyboard (a chat message was sent). */
+    public void textClear() {
+        typerText = "";
+        typerSel = 0;
+        ui.post(() -> {
+            if (typer != null) typer.setText("");
+        });
     }
 
     public int imeHeight() {
@@ -426,8 +635,14 @@ public class MainActivity extends NativeActivity {
             }
         });
         ed.setOnEditorActionListener((v, action, ev) -> {
-            if (typerField == null) return false;
-            // enter/send/done: the field is finished, as pressing enter on a computer
+            String f = typerField;
+            if (f == null) return false;
+            // a chat's send: the message goes, the keyboard stays for the next one
+            if (f.equals("chat") || f.equals("roomchat")) {
+                if (typerEnd == 0 && typerText.trim().length() > 0) typerEnd = 3;
+                return true;
+            }
+            // enter/done: the field is finished, as pressing enter on a computer
             if (typerEnd == 0) typerEnd = 2;
             hideKeyboard();
             return true;
@@ -463,9 +678,11 @@ public class MainActivity extends NativeActivity {
                 ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(1000) });
                 break;
             case "chat":
+            case "roomchat":
                 ed.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-                ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(300) });
+                // ROOM_CHAT and MAX_CHAT in proto.rs
+                ed.setFilters(new InputFilter[] { new InputFilter.LengthFilter(field.equals("roomchat") ? 120 : 300) });
                 break;
             default:
                 ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
@@ -479,7 +696,8 @@ public class MainActivity extends NativeActivity {
         getWindow().getDecorView().setOnApplyWindowInsetsListener((v, wi) -> {
             boolean shown = wi.isVisible(WindowInsets.Type.ime());
             imeHeight = shown ? wi.getInsets(WindowInsets.Type.ime()).bottom : 0;
-            if (imeShown && !shown && typerField != null && typerEnd == 0) {
+            if (shown && typerField != null && typer != null && typer.hasFocus()) imeSeen = true;
+            if (imeShown && !shown && imeSeen && typerField != null && typerEnd == 0) {
                 typerEnd = 1;
                 if (typer != null) typer.clearFocus();
             }

@@ -58,12 +58,30 @@ struct Account {
     earned: u32,
     /// hats bought in the shop
     owned: Vec<u8>,
+    /// coins from playing on your own (`ToServer::Earn`): the day, how many that day, and when the last
+    /// was (seconds since 1970)
+    off_day: u64,
+    off_earned: u32,
+    off_last: u64,
+    /// the day the first-win bonus was last paid
+    first_win: u64,
     /// online matches against people, for the leaderboard; `elo` is the rating less `START_RATING`
     played: u32,
     wins: u32,
     hits: u32,
     throws: u32,
     elo: f32,
+    /// the best result in each drill (`Drill::idx`; 0: none yet), for the drill leaderboards
+    drills: [f32; 3],
+    /// the profile picture (base64 PNG, `proto::pic_ok`) and how often it changed (`Account::pic_rev`)
+    pic: String,
+    pic_n: u32,
+}
+impl Account {
+    /// The picture's revision as games see it: 0 for none.
+    fn pic_rev(&self) -> u32 {
+        if self.pic.is_empty() { 0 } else { self.pic_n }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -106,8 +124,15 @@ pub struct Finished {
     pub winner: u8,
     /// (friend code, team, throws, hits)
     pub players: Vec<(String, u8, u32, u32)>,
-    /// the bets put in when it started: (friend code, team, coins, still there at the end)
-    pub bets: Vec<(String, u8, u32, bool)>,
+    /// the bets put in when it started: (friend code, team, coins, still there at the end, hits)
+    pub bets: Vec<(String, u8, u32, bool, u32)>,
+    /// what kind of bet (`BET_*`), and which team hit first
+    pub kind: u8,
+    pub first_hit: Option<u8>,
+    /// the computer's difficulty, for a match against it
+    pub diff: u8,
+    /// side bets: (friend code, team backed, coins, still there at the end)
+    pub sides: Vec<(String, u8, u32, bool)>,
 }
 /// Rating points at stake in one match.
 const ELO_K: f32 = 32.0;
@@ -273,6 +298,8 @@ fn migrate(st: &mut Store) {
 struct Online {
     conn: u64,
     status: u8,
+    /// the room they said they're in, for their friends to join or watch
+    room: String,
     window: Instant,
     actions: u32,
     progress_at: Option<Instant>,
@@ -404,7 +431,7 @@ impl Social {
         let o = self.online.get(code);
         let last_read = self.store.accounts.get(me).and_then(|m| m.read.get(code).copied()).unwrap_or(0);
         let unread = self.store.chats.get(&pair(me, code)).map_or(0, |c| c.msgs.iter().filter(|m| m.id > last_read && m.from != me).count() as u32);
-        Some(Friend { code: code.into(), name: a.name.clone(), online: o.is_some(), status: o.map_or(STATUS_FREE, |o| o.status), unread })
+        Some(Friend { code: code.into(), name: a.name.clone(), online: o.is_some(), status: o.map_or(STATUS_FREE, |o| o.status), unread, room: o.map(|o| o.room.clone()).unwrap_or_default(), pic: a.pic_rev() })
     }
     /// The list as this person should see it.
     fn list(&self, me: &str) -> FromServer {
@@ -506,7 +533,7 @@ impl Social {
             self.by_conn.remove(&old.conn);
         }
         self.by_conn.insert(conn, code.into());
-        self.online.insert(code.into(), Online { conn, status: STATUS_FREE, window: Instant::now(), actions: 0, progress_at: None });
+        self.online.insert(code.into(), Online { conn, status: STATUS_FREE, room: String::new(), window: Instant::now(), actions: 0, progress_at: None });
         out.push((code.to_string(), me));
         out.extend(progress.map(|p| (code.to_string(), p)));
         out.push((code.to_string(), purse));
@@ -526,7 +553,7 @@ impl Social {
         let me = self.by_conn.get(&conn).cloned().ok_or("Not connected yet")?;
         let o = self.online.get_mut(&me).ok_or("Not connected yet")?;
         // status changes and opening a chat don't count against you
-        if !matches!(m, ToServer::SStatus { .. } | ToServer::ChatOpen { .. } | ToServer::FriendStats { .. } | ToServer::SProgress { .. }) {
+        if !matches!(m, ToServer::SStatus { .. } | ToServer::ChatOpen { .. } | ToServer::FriendStats { .. } | ToServer::SProgress { .. } | ToServer::PicGet { .. }) {
             if o.window.elapsed().as_secs() >= 60 {
                 o.window = Instant::now();
                 o.actions = 0;
@@ -550,9 +577,11 @@ impl Social {
                 self.dirty();
                 self.lists_for_people_around(&me, &mut out);
             }
-            ToServer::SStatus { status } => {
-                if o.status != status {
+            ToServer::SStatus { status, room } => {
+                let room: String = room.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+                if o.status != status || o.room != room {
                     o.status = status.min(STATUS_MATCH);
+                    o.room = room;
                     self.lists_for_people_around(&me, &mut out);
                 }
             }
@@ -573,12 +602,12 @@ impl Social {
             }
             ToServer::FriendAdd { code } => self.add(&me, &clean_code(&code), &mut out)?,
             ToServer::Buy { item } => {
-                let day = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 86_400) as u64;
                 let a = self.store.accounts.get_mut(&me).ok_or("Not connected yet")?;
-                // a costume: the pieces you don't have yet, for less
+                // a costume: the pieces you don't have yet, for less; anything else at today's price (the
+                // day's featured, or this window's flash deal)
                 let (price, items) = match bundle(item) {
                     Some(b) => bundle_price(&b, &a.owned),
-                    None => (price_on(item, day).ok_or("That's not for sale")?, vec![item]),
+                    None => (price_at(item, now()).ok_or("That's not for sale")?, vec![item]),
                 };
                 if items.is_empty() || items.iter().all(|i| a.owned.contains(i)) {
                     return Err("You already have that".into());
@@ -591,6 +620,23 @@ impl Social {
                 info!("coins: {me} bought item {item} for {price}, has {} left", a.coins);
                 out.push((me.clone(), wallet(a, -(price as i64), "Bought in the shop")));
                 self.dirty();
+            }
+            ToServer::Pic { png } => {
+                let Some(a) = self.store.accounts.get_mut(&me).filter(|a| !a.user.is_empty()) else { return Err("Log in to set a picture".into()) };
+                if !png.is_empty() && !pic_ok(&png) {
+                    return Err("That picture didn't work, try another".into());
+                }
+                a.pic_n += 1;
+                info!("friends: {me} {} their picture ({} bytes)", if png.is_empty() { "took down" } else { "put up" }, png.len());
+                a.pic = png;
+                out.push((me.clone(), FromServer::Pic { code: me.clone(), rev: a.pic_rev(), png: a.pic.clone() }));
+                self.dirty();
+                self.lists_for_people_around(&me, &mut out);
+            }
+            ToServer::PicGet { code } => {
+                let code = clean_code(&code);
+                let (rev, png) = self.store.accounts.get(&code).map_or((0, String::new()), |a| (a.pic_rev(), a.pic.clone()));
+                out.push((me.clone(), FromServer::Pic { code, rev, png }));
             }
             ToServer::Board { by } => {
                 let (rows, mine) = self.board(&me, by);
@@ -700,6 +746,28 @@ impl Social {
             out.push((to.into(), FromServer::Note { note }));
         }
     }
+    /// News from the FlunkCie for every account, or the one `to` names (friend code or username): a
+    /// `NOTE_NEWS` each. How many got it, and what to send to those online.
+    pub fn news(&mut self, title: &str, text: &str, to: &str) -> (usize, Out) {
+        let cut = |s: &str, n: usize| s.trim().chars().take(n).collect::<String>();
+        let (title, text) = (cut(title, NEWS_TITLE), cut(text, NEWS_TEXT));
+        let to = to.trim();
+        let who: Vec<String> = if to.is_empty() {
+            self.store.accounts.keys().cloned().collect()
+        } else if self.store.accounts.contains_key(to) {
+            vec![to.to_string()]
+        } else {
+            self.users.get(&to.to_lowercase()).cloned().into_iter().collect()
+        };
+        let mut out = Vec::new();
+        if title.is_empty() && text.is_empty() {
+            return (0, out);
+        }
+        for code in &who {
+            self.note(code, NOTE_NEWS, "", &title, &text, "", &mut out);
+        }
+        (who.len(), out)
+    }
     /// The notes for a phone's background check: newer than `after`, still current. None: not who they say.
     /// `room_ok` says whether an invite's room can still be joined.
     pub fn notes_for(&self, code: &str, secret: &str, after: u64, room_ok: impl Fn(&str) -> bool) -> Option<Vec<Note>> {
@@ -742,6 +810,7 @@ impl Social {
             (!rs.is_empty()).then(|| rs.iter().sum::<f32>() / rs.len() as f32)
         };
         let (r0, r1) = (avg(0), avg(1));
+        let mut firsts: Vec<String> = Vec::new();
         for p in &ps {
             let won = p.1 == f.winner;
             let them = if p.1 == 0 { r1 } else { r0 };
@@ -749,17 +818,20 @@ impl Social {
             let a = self.store.accounts.get_mut(&p.0).unwrap();
             if let (Some(them), Some(mine)) = (them, mine) {
                 let expect = 1.0 / (1.0 + 10f32.powf((them - mine) / 400.0));
+                let before = a.elo.round() as i32;
                 a.elo += ELO_K * (won as u32 as f32 - expect);
+                out.push((p.0.clone(), FromServer::Rating { mmr: a.elo.round() as i32, delta: a.elo.round() as i32 - before }));
                 a.played += 1;
                 a.wins += won as u32;
                 a.throws += p.2;
                 a.hits += p.3;
             }
-            let pay = match (them.is_some(), won) {
-                (true, true) => WIN_COINS,
-                (true, false) => LOSS_COINS,
-                (false, true) => CPU_WIN_COINS,
-                (false, false) => 0,
+            // against people: by their rating against yours; against the computer: by its difficulty
+            let pay = match (them, mine, won) {
+                (Some(t), Some(m), true) => rating_pay(WIN_COINS, t, m),
+                (Some(t), Some(m), false) => rating_pay(LOSS_COINS, t, m),
+                (_, _, true) => skill_pay(CPU_WIN_COINS, f.diff),
+                (_, _, false) => 0,
             };
             if a.earn_day != today() {
                 a.earn_day = today();
@@ -770,17 +842,38 @@ impl Social {
             a.coins += pay;
             let why = if pay > 0 { if won { "You won online" } else { "For playing online" } } else { "" };
             out.push((p.0.clone(), wallet(a, pay as i64, why)));
+            if won {
+                firsts.push(p.0.clone());
+            }
         }
-        // the bets: the winners still there share the pot; none there, those still there get theirs back
+        for c in firsts {
+            out.extend(self.first_win(&c));
+        }
+        // the bet, by its kind: who takes the pot (of those still there); nobody: those still there get theirs back
         let pot: u32 = f.bets.iter().map(|b| b.2).sum();
-        let winners: Vec<&(String, u8, u32, bool)> = f.bets.iter().filter(|b| b.1 == f.winner && b.3).collect();
-        let take: Vec<(String, u32, &str)> = if !winners.is_empty() {
+        let top = f.bets.iter().filter(|b| b.3).map(|b| b.4).max().unwrap_or(0);
+        let (winners, why): (Vec<&(String, u8, u32, bool, u32)>, &str) = match f.kind {
+            BET_TOP => (f.bets.iter().filter(|b| b.3 && top > 0 && b.4 == top).collect(), "Top hitter: the pot is yours"),
+            BET_FIRST => (f.bets.iter().filter(|b| b.3 && Some(b.1) == f.first_hit).collect(), "First hit: the pot is yours"),
+            _ => (f.bets.iter().filter(|b| b.1 == f.winner && b.3).collect(), "You won the bet"),
+        };
+        let mut take: Vec<(String, u32, &str)> = if !winners.is_empty() {
             let each = pot / winners.len() as u32;
             let rest = pot - each * winners.len() as u32;
-            winners.iter().enumerate().map(|(i, b)| (b.0.clone(), each + if i == 0 { rest } else { 0 }, "You won the bet")).collect()
+            winners.iter().enumerate().map(|(i, b)| (b.0.clone(), each + if i == 0 { rest } else { 0 }, why)).collect()
         } else {
             f.bets.iter().filter(|b| b.3).map(|b| (b.0.clone(), b.2, "Bet called off: nobody to win it")).collect()
         };
+        // side bets: those who backed the winner share the whole pool by what they put in
+        let pool: u32 = f.sides.iter().map(|s| s.2).sum();
+        let backed: u32 = f.sides.iter().filter(|s| s.1 == f.winner && s.3).map(|s| s.2).sum();
+        if backed > 0 {
+            for s in f.sides.iter().filter(|s| s.1 == f.winner && s.3) {
+                take.push((s.0.clone(), (s.2 as u64 * pool as u64 / backed as u64) as u32, "Your side bet came in"));
+            }
+        } else {
+            take.extend(f.sides.iter().filter(|s| s.3).map(|s| (s.0.clone(), s.2, "Side bet back: nobody backed the winner")));
+        }
         if pot > 0 {
             info!("coins: a pot of {pot} goes to {:?}", take.iter().map(|t| (&t.0, t.1)).collect::<Vec<_>>());
         }
@@ -794,14 +887,85 @@ impl Social {
         out
     }
     /// How many coins someone has.
+    /// Coins for playing on your own (`ToServer::Earn`): by the kind, not more often than a match could
+    /// really end, at most `OFFLINE_COINS_DAY` a day; a win can be the day's first.
+    pub fn earn(&mut self, conn: u64, kind: u8, a_: u32) -> Out {
+        let Some(me) = self.by_conn.get(&conn).cloned() else { return Vec::new() };
+        let Some(a) = self.store.accounts.get_mut(&me).filter(|a| !a.user.is_empty()) else { return Vec::new() };
+        let (pay, why) = earn_pay(kind, a_);
+        let t = now();
+        // a drill takes half a minute at least, a match a couple of minutes
+        let gap = if kind == EARN_DRILL { 20 } else { 60 };
+        if pay == 0 || t.saturating_sub(a.off_last) < gap {
+            debug!("coins: {me} earned too soon ({kind})");
+            return Vec::new();
+        }
+        a.off_last = t;
+        if a.off_day != today() {
+            a.off_day = today();
+            a.off_earned = 0;
+        }
+        let pay = pay.min(OFFLINE_COINS_DAY.saturating_sub(a.off_earned));
+        a.off_earned += pay;
+        a.coins += pay;
+        let mut out = Vec::new();
+        if pay > 0 {
+            out.push((me.clone(), wallet(a, pay as i64, why)));
+        }
+        let won = kind == EARN_CPU_WIN || (kind == EARN_TOURNEY && a_ & 0xff > 0);
+        if won {
+            out.extend(self.first_win(&me));
+        }
+        self.dirty();
+        out
+    }
+    /// A finished drill: kept if it's the account's best (the throwing drill's points: most; the others'
+    /// seconds: fewest). Results that can't be real are dropped.
+    pub fn drill(&mut self, conn: u64, kind: u8, v: f32) {
+        let Some(me) = self.by_conn.get(&conn).cloned() else { return };
+        let Some(a) = self.store.accounts.get_mut(&me).filter(|a| !a.user.is_empty()) else { return };
+        if !drill_ok(kind, v) {
+            warn!("drill: {me} sent {v} for drill {kind}, dropped");
+            return;
+        }
+        let k = kind as usize;
+        let old = a.drills[k];
+        if old <= 0.0 || (k == 0 && v > old) || (k > 0 && v < old) {
+            info!("drill: {me} best {v} in drill {kind} (was {old})");
+            a.drills[k] = v;
+            self.dirty();
+        }
+    }
+    /// The day's first win pays `FIRST_WIN_COINS` on top.
+    fn first_win(&mut self, code: &str) -> Out {
+        let Some(a) = self.store.accounts.get_mut(code) else { return Vec::new() };
+        if a.first_win == today() {
+            return Vec::new();
+        }
+        a.first_win = today();
+        a.coins += FIRST_WIN_COINS;
+        vec![(code.into(), wallet(a, FIRST_WIN_COINS as i64, "First win of the day!"))]
+    }
+    /// Coins the server decided on (a tournament online), with the reason for the banner.
+    pub fn grant(&mut self, code: &str, n: u32, why: &str) -> Out {
+        let Some(a) = self.store.accounts.get_mut(code) else { return Vec::new() };
+        a.coins += n;
+        let w = wallet(a, n as i64, why);
+        self.dirty();
+        vec![(code.into(), w)]
+    }
+    /// An account's rating less `START_RATING` (0 for one we don't know).
+    pub fn rating(&self, code: &str) -> f32 {
+        self.store.accounts.get(code).map_or(0.0, |a| a.elo)
+    }
     pub fn coins(&self, code: &str) -> u32 {
         self.store.accounts.get(code).map_or(0, |a| a.coins)
     }
     /// Put a bet in: the coins are taken now (checked beforehand with `coins`).
-    pub fn stake(&mut self, code: &str, n: u32) -> Out {
+    pub fn stake(&mut self, code: &str, n: u32, why: &str) -> Out {
         let Some(a) = self.store.accounts.get_mut(code) else { return Vec::new() };
         a.coins = a.coins.saturating_sub(n);
-        let w = wallet(a, -(n as i64), "Bet placed");
+        let w = wallet(a, -(n as i64), why);
         self.dirty();
         vec![(code.into(), w)]
     }
@@ -824,8 +988,20 @@ impl Social {
     fn board(&self, me: &str, by: u8) -> (Vec<BoardRow>, Option<BoardRow>) {
         // accuracy only once there are enough throws to tell
         // on it: who has played someone online, or has a rating from before (`migrate`)
-        let mut all: Vec<(&String, &Account)> = self.store.accounts.iter().filter(|(_, a)| (a.played > 0 || a.elo != 0.0) && (by != BOARD_ACCURACY || a.throws >= ACCURACY_MIN)).collect();
+        // a drill's: everyone with a result in it, the best first
+        let drill = (by >= BOARD_DRILL).then(|| (by - BOARD_DRILL) as usize).filter(|k| *k < 3);
+        let mut all: Vec<(&String, &Account)> = self
+            .store
+            .accounts
+            .iter()
+            .filter(|(_, a)| match drill {
+                Some(k) => a.drills[k] > 0.0,
+                None => (a.played > 0 || a.elo != 0.0) && (by != BOARD_ACCURACY || a.throws >= ACCURACY_MIN),
+            })
+            .collect();
         let key = |a: &Account| match by {
+            _ if drill == Some(0) => (a.drills[0], 0.0),
+            _ if drill.is_some() => (-a.drills[drill.unwrap()], 0.0),
             BOARD_WINS => (a.wins as f32, a.elo),
             BOARD_COINS => (a.coins as f32, a.elo),
             BOARD_HITS => (a.hits as f32, a.elo),
@@ -833,7 +1009,7 @@ impl Social {
             _ => (a.elo, a.wins as f32),
         };
         all.sort_by(|x, y| key(y.1).partial_cmp(&key(x.1)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| x.0.cmp(y.0)));
-        let row = |i: usize, (c, a): (&String, &Account)| BoardRow { rank: i as u32 + 1, code: c.clone(), name: a.name.clone(), rating: (START_RATING + a.elo).round() as i32, played: a.played, wins: a.wins, hits: a.hits, throws: a.throws, coins: a.coins };
+        let row = |i: usize, (c, a): (&String, &Account)| BoardRow { rank: i as u32 + 1, code: c.clone(), name: a.name.clone(), rating: (START_RATING + a.elo).round() as i32, played: a.played, wins: a.wins, hits: a.hits, throws: a.throws, coins: a.coins, drill: drill.map_or(0.0, |k| a.drills[k]), pic: a.pic_rev() };
         let mine = all.iter().position(|(c, _)| c.as_str() == me).map(|i| row(i, all[i]));
         (all.iter().take(BOARD_TOP).enumerate().map(|(i, x)| row(i, *x)).collect(), mine)
     }

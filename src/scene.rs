@@ -48,6 +48,10 @@ pub struct Look {
     pub hat: u8,
     /// body, build, hair and clothes
     pub wear: body::Wear,
+    /// the beer they drink (`BEERS`)
+    pub beer: u8,
+    /// the ball they throw (`BALLS`)
+    pub ball: u8,
 }
 
 const SKINS: [u32; 5] = [0xd9a98a, 0xc98e66, 0x9a6544, 0x6e4329, 0xe2b597];
@@ -70,6 +74,8 @@ pub fn player_look(team_color: [f32; 3], i: usize, n: usize) -> Look {
         stripes: false,
         hat: 0,
         wear: body::Wear::random(&mut { let mut rng = game::Rng::new(n as u64 * 7919 + 3); move || rng.f() }),
+        beer: (n % BEERS.len()) as u8,
+        ball: 0,
     }
 }
 /// Someone the game puts on the pitch: anyone at all, from a seed (the same seed, the same person).
@@ -84,14 +90,19 @@ pub fn random_look(team_color: [f32; 3], seed: u64) -> Look {
     // now and then one of the shop's hats
     let hat = if r() < 0.12 { crate::net::SHOP[pick(&mut r, crate::net::SHOP.len())].0 } else { 0 };
     let wear = body::Wear::random(&mut r);
-    Look { shirt: team_color, skin, hair, shorts, shoes: hex(0x2a2a2a), socks: hex(0xf0f0ea), cap: None, stripes: false, hat, wear }
+    let beer = pick(&mut r, BEERS.len()) as u8;
+    Look { shirt: team_color, skin, hair, shorts, shoes: hex(0x2a2a2a), socks: hex(0xf0f0ea), cap: None, stripes: false, hat, wear, beer, ball: 0 }
 }
 pub fn ref_look() -> Look {
-    Look { shirt: hex(0xf4f4f0), skin: hex(0xc98e66), hair: hex(0x1a1a1a), shorts: hex(0x161616), shoes: hex(0x161616), socks: hex(0x161616), cap: Some(hex(0x111111)), stripes: true, hat: 0, wear: body::Wear { build: 3, ..body::Wear::starter(0) } }
+    Look { shirt: hex(0xf4f4f0), skin: hex(0xc98e66), hair: hex(0x1a1a1a), shorts: hex(0x161616), shoes: hex(0x161616), socks: hex(0x161616), cap: Some(hex(0x111111)), stripes: true, hat: 0, wear: body::Wear { build: 3, ..body::Wear::starter(0) }, beer: 0, ball: 0 }
 }
 
 pub struct Rig {
     pub hand_r: Vec3,
+    /// the middle of the right palm, where a bottle is held (a little past the wrist, `PALM`)
+    pub palm: Vec3,
+    /// where the middle of a ball held in that hand is
+    pub ball: Vec3,
     pub hand_r_m: Mat4,
     pub mouth: Vec3,
     pub head: Mat4,
@@ -170,10 +181,25 @@ pub fn person(dl: &mut DrawList, model: &Model, p: &Person, lk: &Look, draw: boo
     // these bodies aren't built like the one the poses were made on: where the right hand has to be somewhere
     // (the can on the ground, the lips), the arm is bent to get it there
     let sip = p.vis.sip_k();
-    if reach > 0.01 || sip > 0.01 {
-        let target = if sip >= reach { posed.head.transform_point3(body::MOUTH + vec3(0.0, -0.06, 0.07)) } else { person_m.transform_point3(CAN_AT / build.scale) };
-        let goal = posed.hand_r.lerp(target, sip.max(reach));
+    // which way a palm faces, holding something: in towards the body and forward (the right hand is on −x)
+    let palm_n = root.transform_vector3(vec3(0.8, 0.25, 0.55)).normalize();
+    // drinking, the palm goes to where it holds the bottle with its neck at the lips: in front of the face
+    // and up, the bottom tipped up (`sip_palm`); reaching, to the can on the ground; online, another
+    // person's aim (`Vis::hand_to`: where their ball is, the palm under it)
+    let want = if let Some(ball) = p.vis.hand_to {
+        Some((ball - palm_n * BALL_OFF, 1.0))
+    } else if sip >= reach && sip > 0.01 {
+        Some((sip_palm(posed.head.transform_point3(body::MOUTH), root, lk.beer), sip))
+    } else if reach > 0.01 {
+        Some((person_m.transform_point3(CAN_AT / build.scale), reach))
+    } else {
+        None
+    };
+    if let Some((target, w)) = want {
         let [sh, el] = posed.arm_r;
+        // the arm reaches for the wrist: the palm is a hand's width further on
+        let target = target - (target - sh).normalize_or(Vec3::NEG_Y) * PALM;
+        let goal = posed.hand_r.lerp(target, w);
         let (l1, l2) = (sh.distance(el), el.distance(posed.hand_r));
         let d = (goal - sh).clamp_length(0.05, (l1 + l2) * 0.999);
         let dl = d.length();
@@ -211,11 +237,42 @@ pub fn person(dl: &mut DrawList, model: &Model, p: &Person, lk: &Look, draw: boo
     }
     let mouth = posed.head.transform_point3(body::MOUTH);
     let hand_r_m = root * Mat4::from_translation(root.inverse().transform_point3(posed.hand_r)) * Mat4::from_quat(j[Key::Wr0 as usize]);
-    Rig { hand_r: posed.hand_r, hand_r_m, mouth, head: posed.head, feet: posed.feet }
+    let fore = (posed.hand_r - posed.arm_r[1]).normalize_or(Vec3::NEG_Y);
+    let palm = posed.hand_r + fore * PALM;
+    // a ball held sits on the palm, the fingers round it: out from the palm, square to the forearm
+    let n = (palm_n - fore * palm_n.dot(fore)).normalize_or(palm_n);
+    Rig { hand_r: posed.hand_r, palm, ball: palm + n * BALL_OFF, hand_r_m, mouth, head: posed.head, feet: posed.feet }
 }
 
 /// Where the can stands when someone bends down for it: at their feet, in front (person-local).
 const CAN_AT: Vec3 = vec3(-0.06, 0.12, 0.4);
+/// From the wrist to the middle of the palm.
+pub const PALM: f32 = 0.065;
+/// From the palm to the middle of a ball held in it (a little less than its radius: the fingers spread round it).
+const BALL_OFF: f32 = BR * 0.85;
+/// How far the bottom of a bottle at the lips is tipped up (radians above level, from the mouth out).
+const SIP_TILT: f32 = 0.55;
+/// Where the palm holds a beer while drinking from it: out from the mouth, forward and up, as far as the
+/// neck is from the grip, so the neck is at the lips. `root`: the person's frame (forward is +z).
+fn sip_palm(mouth: Vec3, root: Mat4, beer: u8) -> Vec3 {
+    let fwd = root.transform_vector3(Vec3::Z).normalize_or(Vec3::Z);
+    let (h, ..) = BEERS[beer as usize % BEERS.len()].shape.dims();
+    mouth + (fwd * SIP_TILT.cos() + Vec3::Y * SIP_TILT.sin()) * (h - beer_grip(beer))
+}
+/// A beer in someone's right hand: upright in the palm (beside it, the fingers round it), and as it goes up
+/// (`k`, 0…1) its neck to the lips, the bottom tipped up through the palm. Its base's frame.
+pub fn held_bottle(palm: Vec3, mouth: Vec3, yaw: f32, beer: u8, k: f32) -> Mat4 {
+    let (h, r, ..) = BEERS[beer as usize % BEERS.len()].shape.dims();
+    let grip = beer_grip(beer);
+    // in towards the body from the palm (the right hand is on their −x side)
+    let inward = vec3(yaw.cos(), 0.0, -yaw.sin());
+    let base_low = palm - Vec3::Y * grip + inward * (r + 0.01);
+    let out = (palm - mouth).normalize_or(Vec3::Y);
+    let base_up = mouth + out * h;
+    let k = k.clamp(0.0, 1.0);
+    let up = Vec3::Y.lerp(-out, k).normalize_or(Vec3::Y);
+    Mat4::from_translation(base_low.lerp(base_up, k)) * Mat4::from_quat(Quat::from_rotation_arc(Vec3::Y, up))
+}
 
 /// Hats 1–5 are no longer worn (the faces have hats of their own; 1 is still the referee's cap); from 6 on
 /// they're the shop's (`proto::SHOP`), bought with coins.
@@ -239,11 +296,13 @@ fn emote_prop(dl: &mut DrawList, p: &Person, rig: &Rig, cam: &Cam, seed: usize) 
         // what he breathes out rises from his mouth, right after the drag
         let u = et % 2.6;
         if u > 1.0 {
-            for k in 0..5 {
-                let a = u - 1.0 - k as f32 * 0.14;
-                if a > 0.0 && a < 1.3 {
-                    let at = rig.mouth + vec3(0.04 * (a * 3.0 + k as f32).sin(), 0.28 * a, 0.0);
-                    dl.add.push((Mesh::Quad, inst(billboard(cam.pos, at, 0.05 + 0.16 * a), [0.85, 0.85, 0.85, 0.28 * (1.0 - a / 1.3)], [kind::SOFT, 0.0, 0.0, 0.0])));
+            for k in 0..9 {
+                let a = u - 1.0 - k as f32 * 0.07;
+                if a > 0.0 && a < 1.5 {
+                    let f = a / 1.5;
+                    let seed = ((seed * 7 + k) as f32 * 0.618).fract();
+                    let at = rig.mouth + vec3(0.05 * (a * 2.3 + k as f32).sin() * f, 0.3 * a - 0.04 * (1.0 - f), 0.05 * (a * 1.7 + k as f32 * 2.0).cos() * f);
+                    dl.blend.push((Mesh::Quad, inst(billboard(cam.pos, at, 0.06 + 0.5 * f.sqrt()), [0.86, 0.86, 0.85, 0.42 * (1.0 - f).powf(1.5) * (a * 12.0).min(1.0)], [kind::PUFF, seed, f, 1.0])));
                 }
             }
         }
@@ -348,28 +407,173 @@ pub fn open_crate(dl: &mut DrawList, m: Mat4, col: [f32; 3]) {
         dl.solid(Mesh::Cube, m * t(0.0, 0.15, sd * (0.15 - W * 0.5)) * s(0.4, 0.3, W), col);
         dl.solid(Mesh::Cube, m * t(sd * 0.201, 0.24, 0.0) * s(0.004, 0.04, 0.12), dark);
     }
-    // the bottles, necks up, seen from the front as a row of caps
-    let glass = hex(0x4a2a12);
+    // the bottles, necks up out of their slots, full and capped
     for ix in 0..4 {
         for iz in 0..3 {
             let (x, z) = ((ix as f32 - 1.5) * 0.088, (iz as f32 - 1.0) * 0.086);
-            dl.solid(Mesh::Cyl, m * t(x, 0.11, z) * s(0.034, 0.18, 0.034), glass);
-            dl.solid(Mesh::Cyl, m * t(x, 0.225, z) * s(0.014, 0.06, 0.014), glass);
-            dl.solid(Mesh::Cyl, m * t(x, 0.259, z) * s(0.016, 0.01, 0.016), [0.78, 0.72, 0.5]);
+            let b = m * t(x, W, z) * ry((ix * 3 + iz) as f32 * 1.3);
+            glass(dl, Mesh::Beer, b, AMBER, 1, 0.86, BOTTLE_H, 0.0325);
+            dl.push(Mesh::Cyl, b * t(0.0, 0.2455, 0.0) * s(0.0158, 0.006, 0.0158), [0.82, 0.74, 0.48, 1.0], [kind::LIT, 0.25, 0.0, 0.0]);
         }
     }
 }
-/// How much of a bottle's length is below the hand holding it, near the top.
-pub const BOTTLE_GRIP: f32 = 0.13;
 pub const BOTTLE_H: f32 = 0.25;
+/// Amber glass, as beer comes in: what it lets through, and how much it shows when empty.
+const AMBER: [f32; 4] = [0.62, 0.3, 0.08, 0.42];
+/// Glass (or clear plastic) round what's in it (`kind::GLASS`): the far wall, then the near one. `fill` is how
+/// full, along the bottle's own height `h` and radius `r` (base at the origin of `m`, up its y); the liquid's
+/// surface stays level however the bottle leans (`liquid`: 1 beer, 2 water). Full of something, it casts a shadow.
+#[allow(clippy::too_many_arguments)]
+pub fn glass(dl: &mut DrawList, mesh: Mesh, m: Mat4, col: [f32; 4], liquid: u8, fill: f32, h: f32, r: f32) {
+    let up = m.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+    let mid = m.transform_point3(vec3(0.0, h * 0.5, 0.0));
+    // how high the bottle stands as it leans, and where in that the liquid comes to: about its volume
+    let tall = h * up.y.abs() + 2.0 * r * (1.0 - up.y * up.y).max(0.0).sqrt();
+    let level = if liquid == 0 { -1e3 } else { mid.y - tall * 0.5 + tall * fill.clamp(0.0, 1.0) };
+    let shadow = if liquid != 0 && fill > 0.05 { 1.0 } else { 0.0 };
+    dl.blend.push((mesh, inst(m, col, [kind::GLASS, level, 0.0, liquid as f32 + 4.0])));
+    dl.blend.push((mesh, inst(m, col, [kind::GLASS, level, shadow, liquid as f32])));
+}
+/// The shape of a beer bottle.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shape {
+    Longneck,
+    Pijpje,
+    Steinie,
+    Beugel,
+    /// a 33 cl can (`Mesh::Can`): opaque, painted all over
+    Can,
+    /// a round cocktail can, like a BuzzBallz: a ball with a band round it and a lid
+    Ball,
+}
+impl Shape {
+    pub fn mesh(self) -> Mesh {
+        match self {
+            Shape::Longneck => Mesh::Beer,
+            Shape::Pijpje => Mesh::Pijpje,
+            Shape::Steinie => Mesh::Steinie,
+            Shape::Beugel => Mesh::Beugel,
+            Shape::Can => Mesh::Can,
+            Shape::Ball => Mesh::Sphere,
+        }
+    }
+    /// height (to the top of the lip), the body's radius, the label (from, to), the neck's foil or label
+    /// (middle, radius), where the hand holds it (from the base)
+    pub fn dims(self) -> (f32, f32, (f32, f32), (f32, f32), f32) {
+        match self {
+            Shape::Longneck => (0.2445, 0.0325, (0.045, 0.135), (0.216, 0.0153), 0.125),
+            Shape::Pijpje => (0.22, 0.029, (0.04, 0.112), (0.197, 0.0146), 0.11),
+            Shape::Steinie => (0.185, 0.032, (0.03, 0.095), (0.165, 0.0163), 0.085),
+            Shape::Beugel => (0.252, 0.0355, (0.05, 0.135), (0.0, 0.0), 0.12),
+            Shape::Can => (0.115, 0.033, (0.012, 0.1), (0.0, 0.0), 0.06),
+            Shape::Ball => (0.121, 0.052, (0.04, 0.064), (0.0, 0.0), 0.05),
+        }
+    }
+}
+/// One beer's bottle, as you'd know it across a park (no logos): shape, glass (what it lets through, and how
+/// much it shows), the label, a band on it, the cap or the neck's foil.
+pub struct BeerStyle {
+    pub name: &'static str,
+    pub shape: Shape,
+    pub glass: [f32; 4],
+    pub label: u32,
+    pub band: u32,
+    pub cap: u32,
+}
+const GREEN: [f32; 4] = [0.22, 0.58, 0.24, 0.4];
+/// The beers you can pick (`Profile.beer`, online `Member.beer`): the big Dutch ones, and a few more. New
+/// ones go at the end: the number is what's saved and sent.
+/// The balls you can throw (profile sheet): a name, three colours for its picture, the level it unlocks at
+/// (`save::UNLOCKS`). The shader's `ball_mat` draws them, in the same order; the number is what's saved and
+/// sent, so new ones go at the end.
+pub struct BallStyle {
+    pub name: &'static str,
+    pub cols: [u32; 3],
+}
+pub const BALLS: [BallStyle; 8] = [
+    BallStyle { name: "Classic", cols: [0xf5bd1f, 0x1a4db3, 0xf2eddb] },
+    BallStyle { name: "Beach", cols: [0xe6201a, 0xf2f2f2, 0x1a62e0] },
+    BallStyle { name: "Sunset", cols: [0xff7320, 0xe6387f, 0x5c248f] },
+    BallStyle { name: "Midnight", cols: [0x0b0b0d, 0x33ff73, 0x141417] },
+    BallStyle { name: "Ice", cols: [0xf2f7ff, 0x8cccff, 0xd1ebff] },
+    BallStyle { name: "Gold", cols: [0xffb338, 0xd99420, 0xffd88a] },
+    BallStyle { name: "Basket", cols: [0xd95c17, 0x080808, 0xd95c17] },
+    BallStyle { name: "Disco", cols: [0xd9d9e0, 0x8c8c99, 0xf5f5ff] },
+];
+
+pub const BEERS: [BeerStyle; 12] = [
+    BeerStyle { name: "Heineken", shape: Shape::Longneck, glass: GREEN, label: 0x1d6b34, band: 0xc8102e, cap: 0x1d6b34 },
+    BeerStyle { name: "Amstel", shape: Shape::Pijpje, glass: AMBER, label: 0xc0141c, band: 0xd8b45a, cap: 0xc0141c },
+    BeerStyle { name: "Grolsch", shape: Shape::Beugel, glass: GREEN, label: 0x1f4f2c, band: 0xf2efe4, cap: 0xf4f2ec },
+    BeerStyle { name: "Bavaria", shape: Shape::Pijpje, glass: GREEN, label: 0xeeeef0, band: 0x1f4a9a, cap: 0x1f4a9a },
+    BeerStyle { name: "Hertog Jan", shape: Shape::Steinie, glass: AMBER, label: 0xe8dcb4, band: 0x8a1a1a, cap: 0xb8923a },
+    BeerStyle { name: "Brand", shape: Shape::Pijpje, glass: AMBER, label: 0xf2eee4, band: 0xc41a1e, cap: 0xc41a1e },
+    BeerStyle { name: "Dommelsch", shape: Shape::Pijpje, glass: AMBER, label: 0x1c2f63, band: 0xd8b45a, cap: 0xd8b45a },
+    BeerStyle { name: "Gulpener", shape: Shape::Pijpje, glass: AMBER, label: 0x24452e, band: 0xc9a23a, cap: 0xc9a23a },
+    BeerStyle { name: "Brouwers", shape: Shape::Pijpje, glass: AMBER, label: 0xf0e6cc, band: 0x1b3f8b, cap: 0x1b3f8b },
+    BeerStyle { name: "BuzzBallz", shape: Shape::Ball, glass: AMBER, label: 0xff4fa3, band: 0x2ac4e0, cap: 0xc4c4c8 },
+    BeerStyle { name: "Dors", shape: Shape::Can, glass: AMBER, label: 0xd4202a, band: 0xf2c230, cap: 0xc4c4c8 },
+    BeerStyle { name: "Jupiler", shape: Shape::Steinie, glass: AMBER, label: 0xc8102e, band: 0xf2e6c8, cap: 0xc8102e },
+];
+/// A beer's bottle (`BEERS`), its base at the origin, `fill` of it left.
+pub fn beer_bottle(dl: &mut DrawList, m: Mat4, beer: u8, fill: f32) {
+    let b = &BEERS[beer as usize % BEERS.len()];
+    let (h, r, (l0, l1), (ny, nr), _) = b.shape.dims();
+    let (label, band, cap) = (hex(b.label), hex(b.band), hex(b.cap));
+    let solid = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
+    // cans: painted metal, nothing to see through
+    match b.shape {
+        Shape::Can => {
+            dl.push(Mesh::Can, m, solid(label), [kind::LIT, 0.45, 1.0, 0.0]);
+            dl.push(Mesh::Cyl, m * t(0.0, (l0 + l1) * 0.5, 0.0) * s(r * 1.004, (l1 - l0) * 0.18, r * 1.004), solid(band), [kind::LIT, 0.45, 0.0, 0.0]);
+            dl.push(Mesh::Cyl, m * t(0.0, 0.1115, 0.0) * s(0.0268, 0.004, 0.0268), solid(cap), [kind::LIT, 0.6, 0.0, 0.0]);
+            return;
+        }
+        Shape::Ball => {
+            dl.push(Mesh::Sphere, m * t(0.0, r, 0.0) * su(r), solid(label), [kind::LIT, 0.08, 1.0, 0.0]);
+            dl.push(Mesh::Cyl, m * t(0.0, r, 0.0) * s(r * 1.03, 0.018, r * 1.03), solid(band), [kind::LIT, 0.08, 0.0, 0.0]);
+            dl.push(Mesh::Cyl, m * t(0.0, h - 0.009, 0.0) * s(0.021, 0.018, 0.021), solid(cap), [kind::LIT, 0.5, 0.0, 0.0]);
+            return;
+        }
+        _ => {}
+    }
+    glass(dl, b.shape.mesh(), m, b.glass, if fill > 0.01 { 1 } else { 0 }, fill * 0.86, h, r);
+    // the label (sitting clear of the glass's facets), and a band round it
+    let lr = r * 1.04;
+    dl.push(Mesh::Cyl, m * t(0.0, (l0 + l1) * 0.5, 0.0) * s(lr, l1 - l0, lr), solid(label), [kind::LIT, 0.0, 0.0, 0.0]);
+    dl.push(Mesh::Cyl, m * t(0.0, l0 + (l1 - l0) * 0.22, 0.0) * s(lr * 1.003, (l1 - l0) * 0.12, lr * 1.003), solid(band), [kind::LIT, 0.0, 0.0, 0.0]);
+    if nr > 0.0 {
+        dl.push(Mesh::Cyl, m * t(0.0, ny, 0.0) * s(nr * 1.05, 0.016, nr * 1.05), solid(label), [kind::LIT, 0.0, 0.0, 0.0]);
+    }
+    if b.shape == Shape::Beugel {
+        // the swing-top: a porcelain stopper with its red rubber, held down by a wire either side
+        dl.push(Mesh::Hemi, m * t(0.0, h + 0.004, 0.0) * s(0.0175, 0.014, 0.0175), solid(cap), [kind::LIT, 0.35, 0.0, 0.0]);
+        dl.solid(Mesh::Cyl, m * t(0.0, h + 0.002, 0.0) * s(0.0185, 0.004, 0.0185), hex(0xc0281e));
+        for sd in [-1.0f32, 1.0] {
+            dl.solid(Mesh::Cyl, m * t(sd * 0.021, h - 0.014, 0.0) * rz(sd * 0.12) * s(0.0012, 0.04, 0.0012), [0.55, 0.55, 0.55]);
+        }
+    } else {
+        // the crown cap
+        dl.push(Mesh::Cyl, m * t(0.0, h + 0.002, 0.0) * s(0.0158, 0.006, 0.0158), solid(cap), [kind::LIT, 0.3, 0.0, 0.0]);
+    }
+}
+/// Where the hand holds a beer's bottle, up from its base.
+pub fn beer_grip(beer: u8) -> f32 {
+    BEERS[beer as usize % BEERS.len()].shape.dims().4
+}
+/// A half-litre of beer, full.
 pub fn bottle(dl: &mut DrawList, m: Mat4, label: [f32; 3]) {
-    // a half-litre beer bottle, its base at the origin: brown glass, a label, a long neck and a crown cap
-    let glass = hex(0x4a2a12);
-    dl.push(Mesh::Cyl, m * t(0.0, 0.085, 0.0) * s(0.032, 0.17, 0.032), [glass[0], glass[1], glass[2], 1.0], [kind::LIT, 0.05, 1.0, 0.0]);
-    dl.solid(Mesh::Cyl, m * t(0.0, 0.085, 0.0) * s(0.0325, 0.085, 0.0325), label);
-    dl.solid(Mesh::Cyl, m * t(0.0, 0.18, 0.0) * s(0.023, 0.03, 0.023), glass);
-    dl.solid(Mesh::Cyl, m * t(0.0, 0.215, 0.0) * s(0.0135, 0.06, 0.0135), glass);
-    dl.solid(Mesh::Cyl, m * t(0.0, 0.246, 0.0) * s(0.015, 0.008, 0.015), [0.8, 0.72, 0.45]);
+    bottle_fill(dl, m, label, 1.0);
+}
+/// A half-litre beer bottle, its base at the origin, `fill` of it left: amber glass, a paper label round the
+/// body and one on the neck, a crown cap.
+pub fn bottle_fill(dl: &mut DrawList, m: Mat4, label: [f32; 3], fill: f32) {
+    // a full bottle is full up into the neck
+    glass(dl, Mesh::Beer, m, AMBER, if fill > 0.01 { 1 } else { 0 }, fill * 0.86, BOTTLE_H, 0.0325);
+    dl.push(Mesh::Cyl, m * t(0.0, 0.09, 0.0) * s(0.0338, 0.085, 0.0338), [label[0], label[1], label[2], 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+    dl.push(Mesh::Cyl, m * t(0.0, 0.054, 0.0) * s(0.034, 0.007, 0.034), [0.86, 0.74, 0.36, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+    dl.push(Mesh::Cyl, m * t(0.0, 0.216, 0.0) * s(0.0153, 0.014, 0.0153), [label[0], label[1], label[2], 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+    dl.push(Mesh::Cyl, m * t(0.0, 0.2455, 0.0) * s(0.0158, 0.006, 0.0158), [0.82, 0.74, 0.48, 1.0], [kind::LIT, 0.25, 0.0, 0.0]);
 }
 
 /// One of the park's plants or stones (`nature::MODELS`), standing at `at`, turned and sized; `tint` multiplies
@@ -590,10 +794,13 @@ pub struct SceneOpts {
     pub drill: Option<game::Drill>,
     pub aim_ball: Option<Vec3>,
     pub aim_spin: f32,
-    pub curve_armed: bool,
+    /// the spin on the ball being aimed (`app::Flick::spin`)
+    pub curve_spin: f32,
     pub ring_r: Option<f32>,
     pub hide_thrower: bool,
     pub trail: bool,
+    /// cinematic: no game markings in the world (the referee's gaze)
+    pub clean: bool,
 }
 
 pub struct SceneOut {
@@ -603,7 +810,6 @@ pub struct SceneOut {
 }
 
 const RING_C: [u32; 4] = [0, 0xff8a3d, 0xffd23f, 0x6fdc6f];
-const CAN_COLS: [u32; 2] = [0x2f8f3a, 0xc8102e];
 
 pub fn build(dl: &mut DrawList, model: &Model, g: &Game, cam: &Cam, o: &SceneOpts) -> SceneOut {
     let (ref_mouth, ref_tip, heads) = build_people(dl, model, g, cam, o);
@@ -615,11 +821,14 @@ fn build_people(dl: &mut DrawList, model: &Model, g: &Game, cam: &Cam, o: &Scene
     // people
     let mut hand_of = [[Vec3::ZERO; 3]; 2];
     let mut mouth_of = [[Vec3::ZERO; 3]; 2];
+    let mut ball_of = [[Vec3::ZERO; 3]; 2];
     let mut heads = [[Vec3::ZERO; 3]; 2];
-    // a drill shows only what it needs: your player (and in the running drill one thrower)
+    // a drill shows only what it needs: your player (the one throwing, each throw from the next spot; in
+    // the running drill also one thrower)
     let keep = |ti: usize, i: usize| match o.drill {
         None => true,
         Some(game::Drill::Run) => i == 0,
+        Some(game::Drill::Throw) => ti == 0 && i == g.thrown_by.map_or(g.teams[0].idx, |t| t.1),
         Some(_) => ti == 0 && i == 0,
     };
     for ti in 0..2 {
@@ -630,8 +839,9 @@ fn build_people(dl: &mut DrawList, model: &Model, g: &Game, cam: &Cam, o: &Scene
             let hidden = near || (o.hide_thrower && g.turn == ti && tm.idx == i) || !keep(ti, i);
             let lk = o.looks[ti][i];
             let rig = person(dl, model, p, &lk, p.visible && !hidden);
-            hand_of[ti][i] = rig.hand_r;
+            hand_of[ti][i] = rig.palm;
             mouth_of[ti][i] = rig.mouth;
+            ball_of[ti][i] = rig.ball;
             heads[ti][i] = rig.head.transform_point3(body::CRANIUM + vec3(0.0, body::CRANIUM_R + 0.1, 0.0));
             if p.anim.emote > 0 && p.visible && !hidden {
                 emote_prop(dl, p, &rig, cam, ti * 3 + i);
@@ -651,7 +861,8 @@ fn build_people(dl: &mut DrawList, model: &Model, g: &Game, cam: &Cam, o: &Scene
     let tip = cig.transform_point3(vec3(0.0, 0.037, 0.0));
     if let (true, Some((bt, _))) = (g.ref_hold, g.ref_bottle) {
         // the Strafbier, from the crate to the player: no cigarette in that hand now
-        bottle(dl, t(rr.hand_r.x, rr.hand_r.y - BOTTLE_GRIP, rr.hand_r.z), hex(CAN_COLS[bt]));
+        let (ti, i) = g.ref_bottle.unwrap_or((bt, 0));
+        beer_bottle(dl, held_bottle(rr.palm, rr.mouth, g.referee.vis.yaw, o.looks[ti][i.min(2)].beer, 0.0), o.looks[ti][i.min(2)].beer, 1.0);
     } else {
         dl.solid(Mesh::Cyl, cig * s(0.0048, 0.07, 0.0048), hex(0xf4f1ea));
         let glow = if g.referee.anim.drag() { 0.95 } else { 0.45 } + (g.clock * 9.3).sin() * 0.08;
@@ -659,16 +870,17 @@ fn build_people(dl: &mut DrawList, model: &Model, g: &Game, cam: &Cam, o: &Scene
         dl.push(Mesh::Sphere, t(tip.x, tip.y, tip.z) * su(0.006), [1.0, 0.35, 0.08, 1.0], [kind::UNLIT, 0.0, 0.0, 0.0]);
     }
     let _ = &hand_of;
-    HANDS.with(|h| *h.borrow_mut() = (hand_of, mouth_of));
+    HANDS.with(|h| *h.borrow_mut() = (hand_of, mouth_of, ball_of));
     (rr.mouth, tip, heads)
 }
 
 thread_local! {
-    static HANDS: std::cell::RefCell<([[Vec3; 3]; 2], [[Vec3; 3]; 2])> = const { std::cell::RefCell::new(([[Vec3::ZERO; 3]; 2], [[Vec3::ZERO; 3]; 2])) };
+    /// per player: the palm, the mouth, a ball held (`Rig`)
+    static HANDS: std::cell::RefCell<([[Vec3; 3]; 2], [[Vec3; 3]; 2], [[Vec3; 3]; 2])> = const { std::cell::RefCell::new(([[Vec3::ZERO; 3]; 2], [[Vec3::ZERO; 3]; 2], [[Vec3::ZERO; 3]; 2])) };
 }
 
 fn build_props(dl: &mut DrawList, g: &Game, cam: &Cam, o: &SceneOpts) {
-    let (hand_of, mouth_of) = HANDS.with(|h| *h.borrow());
+    let (hand_of, mouth_of, ball_of) = HANDS.with(|h| *h.borrow());
     let drink_only = o.drill == Some(game::Drill::Drink);
 
     // bottle: a 1.5 L PET bottle with some water in it, tipping about its base edge
@@ -676,35 +888,37 @@ fn build_props(dl: &mut DrawList, g: &Game, cam: &Cam, o: &SceneOpts) {
     let axis = vec3(td.z, 0.0, -td.x).normalize_or(Vec3::X);
     let pivot = td * R;
     let bm = Mat4::from_translation(pivot) * Mat4::from_quat(Quat::from_axis_angle(axis, g.theta)) * Mat4::from_translation(-pivot);
-    // clear plastic you can see the water through; the water and cap are solid
-    dl.blend.push((Mesh::Cyl, inst(bm * t(0.0, 0.11, 0.0) * s(R, 0.22, R), [0.82, 0.92, 1.0, 0.32], [kind::LIT, 0.15, 0.0, 0.0])));
-    dl.blend.push((Mesh::Cone, inst(bm * t(0.0, 0.26, 0.0) * s(R, 0.08, R), [0.82, 0.92, 1.0, 0.32], [kind::LIT, 0.15, 0.0, 0.0])));
-    dl.push(Mesh::Cyl, bm * t(0.0, 0.046, 0.0) * s(R * 0.93, 0.088, R * 0.93), [0.25, 0.5, 0.78, 1.0], [kind::LIT, 0.12, 1.0, 0.0]);
-    dl.solid(Mesh::Cyl, bm * t(0.0, 0.302, 0.0) * s(0.015, 0.03, 0.015), hex(0xdfe8ee));
+    // clear plastic you can see the water through (it stays level as the bottle tips), a label, a blue cap
+    glass(dl, Mesh::Pet, bm, [0.9, 0.96, 1.0, 0.14], 2, 0.3, H, R);
     dl.solid(Mesh::Cyl, bm * t(0.0, H - 0.003, 0.0) * s(0.016, 0.014, 0.016), hex(0x1f6fd1));
-    dl.push(Mesh::Cyl, bm * t(0.0, 0.16, 0.0) * s(R * 1.015, 0.06, R * 1.015), [0.85, 0.2, 0.15, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
+    dl.push(Mesh::Cyl, bm * t(0.0, 0.135, 0.0) * s(R * 1.035, 0.055, R * 1.035), [0.85, 0.2, 0.15, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
 
     // ball
     let mut ball = g.ball;
-    if let Some((ti, i)) = g.holder {
+    // in the thrower's hand, also your own while the kick-off holds and you can't aim yet
+    let kick = (g.kickoff > 0.0 && matches!(g.state, State::Aim | State::CpuAim)).then(|| (g.turn, g.teams[g.turn].idx));
+    if let Some((ti, i)) = g.holder.or(kick) {
         if !g.ball_free {
-            ball = hand_of[ti][i] + vec3(0.0, -0.02, 0.0);
+            ball = ball_of[ti][i];
         }
     }
+    // whose ball it is: who threw it, or who's about to
+    let (bt, bi) = g.thrown_by.or(g.holder).unwrap_or((g.turn, g.teams[g.turn].idx));
+    let style = o.looks[bt][bi].ball % BALLS.len() as u8;
     let mut rot = g.ball_rot;
     if let Some(b) = o.aim_ball {
         ball = b;
         rot = Quat::from_rotation_z(-o.aim_spin);
     }
     if !drink_only {
-    let em = if o.curve_armed { if (g.clock * 18.0).sin() > 0.0 { 0.6 } else { 0.35 } } else if g.ball_curve != 0.0 && g.ball_free { 0.25 } else { 0.0 };
-    dl.push(Mesh::Sphere, Mat4::from_translation(ball) * Mat4::from_quat(rot) * su(BR), [0.55, 0.35, 0.0, 1.0], [kind::BALL, em, 1.0, 0.0]);
+    let sp = o.curve_spin.abs();
+    let em = if sp >= crate::app::SPIN_CURVE { 0.2 + 0.25 * sp } else if g.ball_curve != 0.0 && g.ball_free { 0.25 } else { 0.0 };
+    dl.push(Mesh::Sphere, Mat4::from_translation(ball) * Mat4::from_quat(rot) * su(BR), [0.55, 0.35, 0.0, 1.0], [kind::BALL, em, 1.0, style as f32]);
     }
 
     // beers: at their feet, in hand while sipping, knocked over where the ball hit them
     for ti in 0..2 {
         let tm = &g.teams[ti];
-        let col = hex(CAN_COLS[ti]);
         for i in 0..3 {
             if o.drill.is_some() && !(drink_only && ti == 0 && i == 0) {
                 continue;
@@ -722,12 +936,18 @@ fn build_props(dl: &mut DrawList, g: &Game, cam: &Cam, o: &SceneOpts) {
                 n -= 1;
             }
             let sip = p.anim.sip && p.visible;
+            let beer = o.looks[ti][i].beer;
+            // what's left in the one being drunk (the first); the others are full
+            let left = if v <= 0.0 { 0.0 } else { let f = v - (v - 1e-6).floor(); if f <= 1e-6 { 1.0 } else { f.min(1.0) } };
             for k in 0..n {
+                let fill = if k == 0 { left } else { 1.0 };
                 if let Some((_, d)) = g.knocked.iter().find(|(key, _)| *key == (ti, i, k)) {
                     let cp = tm.can_pos(i, k);
                     let dir = vec3(d[0], 0.0, d[1]).normalize_or(Vec3::X);
                     let q = Quat::from_rotation_arc(Vec3::Y, dir);
-                    bottle(dl, t(cp[0] + d[0] * 0.125, 0.033, cp[1] + d[1] * 0.125) * Mat4::from_quat(q) * t(0.0, -BOTTLE_H * 0.5, 0.0), col);
+                    // knocked over: most of it has run out on the grass
+                    let (bh, br, ..) = BEERS[beer as usize % BEERS.len()].shape.dims();
+                    beer_bottle(dl, t(cp[0] + d[0] * bh * 0.5, br, cp[1] + d[1] * bh * 0.5) * Mat4::from_quat(q) * t(0.0, -bh * 0.5, 0.0), beer, fill * 0.25);
                     continue;
                 }
                 // the first bottle is in the hand while the team drinks (or sneaks a sip), and goes up to the lips
@@ -735,25 +955,29 @@ fn build_props(dl: &mut DrawList, g: &Game, cam: &Cam, o: &SceneOpts) {
                 let grab = ((p.vis.carry_t - (crate::anim::CAN_GRAB - 0.06)) / 0.08).clamp(0.0, 1.0);
                 let in_hand = k == 0 && p.visible && (finishing || (v > 0.0 && grab > 0.0));
                 if in_hand && !(o.hide_thrower && g.turn == ti && tm.idx == i) {
-                    let hand = hand_of[ti][i];
-                    let to_mouth = (mouth_of[ti][i] + vec3(0.0, 0.03, 0.0) - hand).normalize_or(Vec3::Y);
-                    let up = Vec3::Y.lerp(to_mouth, p.vis.sip_k()).normalize_or(Vec3::Y);
-                    let q = Quat::from_rotation_arc(Vec3::Y, up);
+                    let held = held_bottle(hand_of[ti][i], mouth_of[ti][i], p.vis.yaw, beer, p.vis.sip_k());
                     let cp = tm.can_pos(i, k);
-                    let held = hand - up * BOTTLE_GRIP;
-                    let at = if finishing { held } else { vec3(cp[0], 0.0, cp[1]).lerp(held, grab * grab * (3.0 - 2.0 * grab)) };
-                    bottle(dl, Mat4::from_translation(at) * Mat4::from_quat(q), col);
+                    // close to the grab it slides from the ground into the hand
+                    let m = if finishing {
+                        held
+                    } else {
+                        let e = grab * grab * (3.0 - 2.0 * grab);
+                        let (s0, r0, t0) = t(cp[0], 0.0, cp[1]).to_scale_rotation_translation();
+                        let (s1, r1, t1) = held.to_scale_rotation_translation();
+                        Mat4::from_scale_rotation_translation(s0.lerp(s1, e), r0.slerp(r1, e), t0.lerp(t1, e))
+                    };
+                    beer_bottle(dl, m, beer, fill);
                     continue;
                 }
                 let cp = tm.can_pos(i, k);
                 let m = t(cp[0], 0.0, cp[1]) * ry(k as f32 * 0.9 + i as f32);
-                bottle(dl, m, col);
+                beer_bottle(dl, m, beer, fill);
             }
         }
     }
 
     // the referee's gaze on the lawn
-    if g.gaze_op > 0.01 && o.drill.is_none() {
+    if g.gaze_op > 0.01 && o.drill.is_none() && !o.clean {
         let m = t(g.referee.pos.x, 0.035, g.referee.pos.z) * ry(g.ref_head_yaw());
         dl.add.push((Mesh::Fan, inst(m, [g.gaze_col[0], g.gaze_col[1], g.gaze_col[2], g.gaze_op], [kind::GAZE, 0.0, 0.0, 0.0])));
     }
@@ -766,20 +990,121 @@ fn build_props(dl: &mut DrawList, g: &Game, cam: &Cam, o: &SceneOpts) {
     // smoke
     for p in g.smoke.iter().filter(|_| o.drill.is_none()) {
         let k = 1.0 - p.life / p.max;
-        let size = p.s0 + (p.s1 - p.s0) * k.sqrt();
-        let a = p.o * (1.0 - k) * (k * 8.0).min(1.0);
-        dl.blend.push((Mesh::Quad, inst(billboard(cam.pos, p.pos, size * 2.0), [0.87, 0.89, 0.91, a], [kind::SOFT, 0.0, 0.0, 1.0])));
+        // a breath spreads fast as it mixes into the air, then hardly more; the thread from the tip widens steadily
+        let grow = if p.tip { k } else { 1.0 - (1.0 - k).powf(3.0) };
+        let size = p.s0 + (p.s1 - p.s0) * grow;
+        let a = p.o * (1.0 - k).powf(1.4) * (k * 14.0).min(1.0);
+        // smoke from the tip is bluish (fine particles scatter blue), breathed out it's grey-white
+        let c = if p.tip { [0.74, 0.79, 0.9] } else { [0.86, 0.86, 0.84] };
+        dl.blend.push((Mesh::Quad, inst(billboard(cam.pos, p.pos, size * 2.0), [c[0], c[1], c[2], a], [kind::PUFF, p.seed, k, 1.0])));
     }
     // beer splashes
     for sp in &g.splash {
         dl.push(Mesh::Sphere, t(sp.pos.x, sp.pos.y, sp.pos.z) * su(0.012 + sp.life * 0.01), [0.95, 0.75, 0.25, 1.0], [kind::LIT, 0.3, 0.0, 0.0]);
     }
-    // ball trail
+    // the ball's speed streaks
     if o.trail && g.state == State::Flight {
-        let n = g.trail.len();
-        for (i, p) in g.trail.iter().enumerate() {
-            let k = (i + 1) as f32 / n.max(1) as f32;
-            dl.add.push((Mesh::Quad, inst(billboard(cam.pos, *p, 0.09 * k + 0.02), [1.0, 0.95, 0.8, 0.35 * k], [kind::SOFT, 0.0, 0.0, 0.0])));
+        ball_fx(dl, g, cam);
+    }
+}
+
+/// The speed streaks behind the ball (`ball_fx`): each sits round its path at an angle (rad) and a distance
+/// (ball radii) and runs back a share of the streaks' reach, this wide.
+const STREAKS: [(f32, f32, f32, f32); 12] = [
+    (0.2, 0.95, 1.0, 1.0),
+    (0.7, 0.6, 0.45, 0.3),
+    (1.2, 0.9, 0.8, 0.6),
+    (1.7, 0.75, 0.3, 0.25),
+    (2.3, 0.95, 0.65, 0.85),
+    (2.8, 0.5, 0.9, 0.35),
+    (3.3, 0.9, 0.4, 0.5),
+    (3.9, 0.95, 0.95, 0.9),
+    (4.5, 0.7, 0.55, 0.3),
+    (5.0, 0.9, 0.25, 0.45),
+    (5.5, 0.8, 0.75, 0.7),
+    (6.0, 0.65, 0.5, 0.25),
+];
+
+/// The flying ball's speed streaks, like a comic's: white lines of different lengths in a tube round its
+/// path, coming out from behind the ball and running to a point (`m_trail`), longer the faster it goes. A
+/// curveball spins round the way it flies (`Game::spin_seen`), and its lines twist with it, where its
+/// surface was as it went.
+fn ball_fx(dl: &mut DrawList, g: &Game, cam: &Cam) {
+    let speed = g.ball_vel.length();
+    let fade = ((speed - 0.4) / 2.0).clamp(0.0, 1.0);
+    if fade <= 0.0 {
+        return;
+    }
+    // how much they show: none for a ball that's only rolling or dropping, all of them for a hard throw
+    let sp = ((speed - 2.0) / 9.0).clamp(0.0, 1.0);
+    if sp <= 0.0 {
+        return;
+    }
+    let c = g.ball_curve.abs();
+    let curve = ((c - 0.15) / (game::CURVE_MIN - 0.15)).clamp(0.0, 1.0);
+    // the path so far, smoothed (Catmull-Rom, three pieces between points), ending at the ball
+    let mut pts: Vec<Vec3> = g.trail.clone();
+    if pts.last().map_or(true, |p| p.distance(g.ball) > 0.01) {
+        pts.push(g.ball);
+    }
+    if pts.len() < 2 {
+        return;
+    }
+    let n = pts.len();
+    let at = |i: isize| pts[i.clamp(0, n as isize - 1) as usize];
+    let mut path = Vec::with_capacity(n * 3);
+    for i in 0..n - 1 {
+        let (p0, p1, p2, p3) = (at(i as isize - 1), at(i as isize), at(i as isize + 1), at(i as isize + 2));
+        for k in 0..3 {
+            let t = k as f32 / 3.0;
+            let (t2, t3) = (t * t, t * t * t);
+            path.push(0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3));
+        }
+    }
+    path.push(pts[n - 1]);
+    let mut along = vec![0.0f32; path.len()];
+    for i in 1..path.len() {
+        along[i] = along[i - 1] + path[i].distance(path[i - 1]);
+    }
+    let total = along[path.len() - 1];
+    // a point on the path this far back from the ball
+    let back = |b: f32| {
+        let a = (total - b).clamp(0.0, total);
+        let i = along.partition_point(|&x| x < a).clamp(1, path.len() - 1);
+        let (a0, a1) = (along[i - 1], along[i]);
+        path[i - 1].lerp(path[i], ((a - a0) / (a1 - a0).max(1e-5)).clamp(0.0, 1.0))
+    };
+    let reach = 1.0 + 4.5 * sp;
+    // tied to the ball's own spin round the way it flies (`Game::spin_seen`): a line this far back left
+    // the ball when it had turned that much less, so they twist at its rate over its speed
+    let twist = game::SPIN_SEEN * g.ball_curve / speed.max(1.0);
+    const N: usize = 16;
+    for (k, &(ang, rad, len, wid)) in STREAKS.iter().enumerate() {
+        // from inside the ball (it hides where they start) back to their point
+        let b0 = BR * 0.3;
+        let b1 = (b0 + reach * len).min(total);
+        if b1 < b0 + 0.05 {
+            continue;
+        }
+        let mut prev: Option<(Vec3, Vec3, f32)> = None;
+        for j in 0..=N {
+            let s = j as f32 / N as f32;
+            let b = b0 + (b1 - b0) * s;
+            let ahead = (back(b - 0.05) - back(b + 0.05)).normalize_or(Vec3::X);
+            let n1 = ahead.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X);
+            // turning by +th round `ahead`, as the ball does
+            let n2 = ahead.cross(n1);
+            let th = ang + g.spin_a - twist * b;
+            let p = back(b) + (n1 * th.cos() + n2 * th.sin()) * rad * BR * (1.0 + 0.3 * s);
+            let side = ahead.cross((cam.pos - p).normalize_or(Vec3::Y)).try_normalize().unwrap_or(n1);
+            // thick by the ball, to a point; from far off still a pixel and a half or so, or they break up
+            let w = (BR * 0.1 * wid).max(p.distance(cam.pos) * (0.0008 + 0.0008 * wid)) * (1.0 - s).powf(0.8);
+            let u = 1.0 - s;
+            if let Some((q, qs, qu)) = prev {
+                let m = Mat4::from_cols((p - side * w).extend(u), (q - qs).extend(qu), (q + qs).extend(qu), (p + side * w).extend(u));
+                dl.add.push((Mesh::Quad, inst(m, [curve, sp, 0.0, fade], [kind::TRAIL, b1 - b0, k as f32, 0.0])));
+            }
+            prev = Some((p, side * w, u));
         }
     }
 }
@@ -853,8 +1178,12 @@ mod pose_tests {
         p.anim.carry = true;
         p.anim.sip = true;
         let r = rig_after(&mut p, 2.0, 0.0);
-        println!("sip hand {:?} mouth {:?} dist {}", r.hand_r, r.mouth, r.hand_r.distance(r.mouth));
-        assert!(r.hand_r.distance(r.mouth) < 0.15, "the hand stays {} from the mouth", r.hand_r.distance(r.mouth));
+        // drinking: the palm holds the bottle with its neck at the lips, out in front of the face
+        let want = { let (h, ..) = BEERS[0].shape.dims(); h - beer_grip(0) };
+        let d = r.palm.distance(r.mouth);
+        println!("sip palm {:?} mouth {:?} dist {d} (want {want})", r.palm, r.mouth);
+        assert!((d - want).abs() < 0.06, "the palm is {d} from the mouth, not {want}");
+        assert!(r.palm.y > r.mouth.y && r.palm.z > r.mouth.z, "the palm is in front of the face and above the mouth");
         // squat: feet stay down
         let mut p = Person::new(Vec3::ZERO, 0.0);
         p.anim.mode = AMode::Bend;
@@ -940,7 +1269,7 @@ mod perf_tests {
             crate::anim::animate(&mut g.referee, 1.0 / 60.0, None, 2.9);
             let t2 = t0.elapsed().as_secs_f64() * 1000.0;
             let mut dl = DrawList::default();
-            let o = SceneOpts { looks: looks.clone(), drill: None, aim_ball: None, aim_spin: 0.0, curve_armed: false, ring_r: None, hide_thrower: false, trail: true };
+            let o = SceneOpts { looks: looks.clone(), drill: None, aim_ball: None, aim_spin: 0.0, curve_spin: 0.0, ring_r: None, hide_thrower: false, trail: true, clean: false };
             let out = build(&mut dl, &m, &g, &cam, &o);
             mouth = out.ref_mouth;
             let _ = &mut tip;

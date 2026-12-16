@@ -15,6 +15,8 @@ services:
       - "8787:8787"
     environment:
       FLUNKI_DATA: /data/flunkiebal-data.json
+      # the key for sending news to everyone (POST /api/news), from .env next to this file (not in git)
+      FLUNKI_NEWS_KEY: ${FLUNKI_NEWS_KEY:-}
       # FLUNKI_LOG: debug   # also log throws, hits and fouls
     volumes:
       # friends, messages and pair stats

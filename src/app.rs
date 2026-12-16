@@ -5,6 +5,7 @@ use crate::audio::{Audio, Cue};
 use crate::game::{self, AMode, Drill, Foot, Game, Mode, Person, Sfx, StatEv, State, ThrowSpec};
 use crate::gfx::{DrawList, FrameData, Gfx, Globals, SceneCallback};
 use crate::model::Model;
+use crate::cine::SpecMode;
 use crate::net::{self, FromServer, Input, Net, ToServer};
 use crate::save::{self, MatchRec, Save, XpResult};
 use crate::scene::{self, hex, Cam, Look, SceneOpts};
@@ -55,6 +56,8 @@ pub(crate) enum PlayStep {
     Cpu,
     Hot,
     Online,
+    /// a tournament on your own: picking its size, then its bracket between matches
+    Tourney,
 }
 
 /// Which in-match menu is open.
@@ -71,6 +74,8 @@ pub(crate) enum CtlKind {
     Sneak,
     Qm,
     Emote,
+    /// cinematic camera on/off
+    Cine,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Ctl {
@@ -84,10 +89,32 @@ pub(crate) struct Flick {
     pub cur: Pos2,
     pub s: Pos2,
     pub prev_ang: Option<f32>,
+    /// how far the finger has turned, all told (radians): the ball turns with it as you circle
     pub acc: f32,
-    pub armed: i32,
+    /// the ball's spin, about −1…1 (the way the finger circles): circling spins it up, a little more each
+    /// turn and more the quicker you go; the other way slows it down; left alone it runs down (`SPIN_FADE`)
+    pub spin: f32,
     pub spin_vis: f32,
 }
+/// How long each arena stays behind the main menu, and the sweep to the next one takes (seconds).
+pub(crate) const MENU_HOLD: f32 = 5.0;
+pub(crate) const MENU_STING: f32 = 1.1;
+/// TV graphics: a sweep between the cinematic camera's shots, and the match-up card at kick-off (seconds).
+pub(crate) const CUT_SWEEP: f32 = 0.6;
+/// The kick-off: the match-up card and the camera's tour (`game::KICKOFF`, while play holds), then the HUD
+/// slides in (`hud_in`) until `INTRO_DUR`.
+pub(crate) const INTRO_DUR: f32 = 4.6;
+/// How long (seconds) the camera stays your own after your throw, before cinematic mode cuts away.
+const OWN_FOLLOW: f32 = 1.3;
+/// How long (seconds) the camera stays where you aimed from after your throw, so you see the ball go,
+/// before it pulls back to follow it.
+const OWN_HOLD: f32 = 1.1;
+/// Spin a full turn of circling adds (two quick turns: about full spin).
+pub(crate) const SPIN_PER_TURN: f32 = 0.42;
+/// How long spin takes to run down to a third, left alone (seconds).
+pub(crate) const SPIN_FADE: f32 = 1.4;
+/// From this much spin on, a throw is a curveball (its bend is noticeable, and a hit with it counts extra).
+pub(crate) const SPIN_CURVE: f32 = game::CURVE_MIN;
 
 pub(crate) enum PressUse {
     Flick,
@@ -99,8 +126,30 @@ pub(crate) struct Bubble {
     pub t: usize,
     pub i: usize,
     pub msg: usize,
+    /// a typed message instead of quick message `msg`
+    pub text: Option<String>,
     pub life: f32,
 }
+impl Bubble {
+    pub fn say(&self) -> &str {
+        self.text.as_deref().unwrap_or(voice::QM[self.msg % voice::QM.len()])
+    }
+    /// how long it's up: long enough to read
+    pub fn dur(&self) -> f32 {
+        self.text.as_ref().map_or(2.6, |t| (2.4 + t.chars().count() as f32 * 0.06).min(7.0))
+    }
+}
+
+/// Something earned (or lost), shown one after another with an animation of its own (`ui::rewards`).
+#[derive(Clone, Debug)]
+pub(crate) enum Reward {
+    /// coins: how many (negative: lost), and how many you have now
+    Coins { n: i64, total: u32 },
+    Xp { n: u32 },
+    Mmr { mmr: i32, delta: i32 },
+}
+/// How long each reward shows.
+pub(crate) const REWARD_DUR: f32 = 2.6;
 
 /// Running tallies for the stats page while a match is on.
 #[derive(Default)]
@@ -129,6 +178,8 @@ pub struct FlunkiApp {
     pub(crate) sheet: Sheet,
     pub(crate) step: PlayStep,
     pub(crate) arena: ArenaKey,
+    /// a different arena every match (`save.arena` "random"): picked as each one starts
+    pub(crate) arena_random: bool,
     pub(crate) match_arena: ArenaKey,
     pub(crate) last_shown: ArenaKey,
     pub(crate) cam_pos: Vec3,
@@ -136,9 +187,18 @@ pub struct FlunkiApp {
     pub(crate) cam_snap: bool,
     pub(crate) cam: Cam,
     pub(crate) flick: Option<Flick>,
+    /// when you last threw (the camera stays yours a moment after: `OWN_FOLLOW`)
+    thrown_at: f64,
+    /// online: when and where you last told the room your aim (`ToServer::Aim`)
+    aim_sent: (f64, Vec3),
+    /// online: someone else's aim (who, where, when), and where their hand is shown, eased after it
+    remote_aim: Option<(u32, Vec3, f64)>,
+    remote_hand: Vec3,
     pub(crate) presses: Vec<(u64, PressUse)>,
     pub(crate) touch_seen: bool,
     pub(crate) aim_ball: Vec3,
+    /// how long you've been aiming (-1: not): the ball glides from the hand to where it's aimed from
+    aim_t: f32,
     pub(crate) ring_r: f32,
     pub(crate) banner: Option<(game::Banner, f32)>,
     pub(crate) ref_mouth: Vec3,
@@ -147,7 +207,9 @@ pub struct FlunkiApp {
     pub(crate) space_down: bool,
     pub(crate) hint: Option<(String, f32)>,
     pub(crate) time: f64,
-    pub(crate) frame_list: DrawList,
+    /// the last frame's draw list, handed to the renderer; taken back (once the renderer let go of it)
+    /// so its vectors are reused instead of growing new ones every frame
+    frame_data: Option<Arc<FrameData>>,
     pub(crate) cam_override: Option<(Vec3, Vec3)>,
     /// who the game's own players are this match (`scene::random_look`)
     pub(crate) look_seed: u64,
@@ -166,14 +228,64 @@ pub struct FlunkiApp {
     pub(crate) train_res: Option<(Drill, f32, String, bool, Option<f32>)>,
     pub(crate) train_over_t: f32,
     pub(crate) over_t: f32,
+    /// the match is over and its results are coming: how long since (the coins, XP and rating play
+    /// first, over the winners celebrating, then the results panel)
+    over_wait: Option<f32>,
     pub(crate) lock_note: Option<(String, f32)>,
+    /// news from the FlunkCie that came while the game is on screen: title, text, seconds left
+    pub(crate) news: Option<(String, String, f32)>,
     pub(crate) menu: MatchMenu,
     frames: u32,
     t0: f64,
     pub(crate) qm_sent: f64,
     pub(crate) emote_sent: f64,
     pub(crate) bubbles: Vec<Bubble>,
+    /// rewards waiting to be shown, the first one showing (with what for, and how long it has been up)
+    pub(crate) rewards: std::collections::VecDeque<(Reward, String, f32)>,
+    /// cinematic mode: the camera films the match behind the menu, no buttons (`cine`)
+    pub(crate) cine: Option<crate::cine::Cine>,
+    /// a spectator's camera (`cine::Spect`)
+    pub(crate) spect: crate::cine::Spect,
+    /// dust from running feet (`dust`)
+    dust: crate::dust::Dust,
     pub(crate) qm_muted: bool,
+    /// the room chat's text field
+    pub(crate) chat_in: String,
+    chat_sent: f64,
+    /// put the keyboard in the chat field (enter on a computer opens the chat)
+    pub(crate) chat_focus: bool,
+    /// the lobby's tab: chat, bets, the match (`ui::LOBBY_TABS`)
+    pub(crate) lobby_tab: u8,
+    /// the profile sheet's tab (`ui::PROFILE_TABS`)
+    pub(crate) profile_tab: u8,
+    /// the host's tournament pick in the lobby (0: an ordinary match), and offline the size picked
+    pub(crate) tourney_pick: u8,
+    /// the size picked for a tournament on your own
+    pub(crate) otourney_size: u8,
+    /// the flash-deal window whose ad on the main menu was closed
+    pub(crate) ad_closed: u64,
+    /// the main menu's arena behind it, a new one every few seconds (`menu_turn`), and where in that it is
+    pub(crate) menu_arena: ArenaKey,
+    menu_t: f32,
+    /// keep this frame's picture (the arena changes the next), and change it the next frame
+    menu_capture: bool,
+    /// TV graphics: a sweep from the kept picture to the new one going on (seconds into it), and keeping
+    /// this frame for one (the cinematic camera cuts next frame)
+    sweep: Option<f32>,
+    sweep_capture: bool,
+    /// TV graphics: the match-up card at kick-off, seconds since (negative: none)
+    pub(crate) intro_t: f32,
+    menu_swap: bool,
+    /// a new arena has come up since the main menu showed (its name slides in)
+    menu_seen: bool,
+    /// a tournament on your own: the bracket, and the difficulty it started at
+    pub(crate) otourney: Option<(net::Tourney, usize)>,
+    /// when the open matches were last asked for (the online screen keeps the list fresh)
+    pub(crate) list_t: f64,
+    /// where the open in-match menu (chat, emotes) is: a tap anywhere else closes it
+    pub(crate) menu_rect: Rect,
+    /// patch notes to show: everything newer than this build (the one played here last)
+    pub(crate) patch_from: Option<u32>,
     pub(crate) cpu_qm: Option<(usize, f32)>,
     pub(crate) reset_armed: f32,
     pub(crate) net: Option<Net>,
@@ -184,6 +296,9 @@ pub struct FlunkiApp {
     pub(crate) code_in: String,
     /// the bet the host picks for an online match (coins each), and the leaderboard on show
     pub(crate) stake: u32,
+    /// the kind of bet the host puts on the table (`net::BET_*`), and the side bet amount picked
+    pub(crate) bet_kind: u8,
+    pub(crate) side_amt: u32,
     pub(crate) board: u8,
     /// someone tapped on the leaderboard: their numbers, and a friend request from there
     pub(crate) board_pick: Option<net::BoardRow>,
@@ -207,6 +322,9 @@ pub struct FlunkiApp {
     /// dynamic resolution: how long it's been too slow and fast enough, and no step up before this
     scale_wait: (f32, f32),
     scale_up_after: f64,
+    /// how long it's been too slow at the lowest render scale: the graphics level the game picked
+    /// itself (`Settings.quality_picked` false) then goes down one
+    quality_slow: f32,
     /// test hook: no egui animations
     no_anim: bool,
     /// the pixel density and banner size the fonts were laid out for up front (`ui::warm_fonts`)
@@ -226,6 +344,15 @@ pub struct FlunkiApp {
     /// looked for a tapped notification
     notes_told: (String, String, String, bool),
     open_t: f64,
+    /// the game asked for notifications by itself this time (once, a little after startup)
+    notify_asked: bool,
+    /// a newer build: how getting it goes (Android, `android::update_state`), when it was last read,
+    /// and which newest build the server named was last looked into, when
+    update_state: String,
+    update_t: f64,
+    update_check: (u32, f64),
+    /// the web: the build of the page that's served now, once asked (`version.json`)
+    served: Option<u32>,
     /// the bug report being written
     pub(crate) bug_text: String,
     /// a room from an invite link, joined once we may play online
@@ -235,6 +362,9 @@ pub struct FlunkiApp {
 impl FlunkiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let t0 = now_ms();
+        // the moon's ground, on a thread of its own while the models load
+        crate::moon::prepare();
+        let adapter = cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.get_info());
         let model = Arc::new(Model::load(&[include_bytes!("../assets/people_m.glb"), include_bytes!("../assets/people_f.glb")], include_bytes!("../assets/people.png")).expect("person model"));
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             // a GPU validation error (browsers differ in what they accept) costs a frame, not the game
@@ -252,11 +382,27 @@ impl FlunkiApp {
         game.to_menu();
         // every place is built up front so switching never stalls
         let mut envs = HashMap::new();
-        for k in [ArenaKey::Vondel, ArenaKey::Roof, ArenaKey::Cafe, ArenaKey::Club, ArenaKey::Krakau, ArenaKey::Hub] {
+        for k in [ArenaKey::Vondel, ArenaKey::Roof, ArenaKey::Cafe, ArenaKey::Club, ArenaKey::Krakau, ArenaKey::Moon, ArenaKey::Hub] {
             envs.insert(k.env_id(), arenas::build(k));
         }
         log_str(&format!("startup: places built at {:.0} ms", now_ms() - t0));
-        let save = Save::load();
+        let mut save = Save::load();
+        if !save.settings.quality_picked {
+            if let Some(info) = &adapter {
+                save.settings.quality = auto_quality(info);
+                log_str(&format!("graphics: {} for {:?} {} ({:?})", save.settings.quality().name, info.backend, info.name, info.device_type));
+            }
+        }
+        // a new build on a device that played an older one: say what's new, once
+        let mut patch_from = None;
+        if save.seen_build < flunkiebal_core::proto::APP_BUILD {
+            let played = save.seen_build > 0 || save.logged_in() || save.xp > 0 || !save.matches.is_empty() || save.tut_done;
+            if played {
+                patch_from = Some(save.seen_build);
+            }
+            save.seen_build = flunkiebal_core::proto::APP_BUILD;
+            save.store();
+        }
         let arena = ArenaKey::from_id(&save.arena);
         let mut app = FlunkiApp {
             game,
@@ -265,6 +411,7 @@ impl FlunkiApp {
             envs,
             name_edit: save.profile.name.clone(),
             arena: if save.unlocked(save::Unlock::Arena(arena.id())) { arena } else { ArenaKey::Vondel },
+            arena_random: save.arena == "random",
             save,
             view: View::Menu,
             screen: Screen::Home,
@@ -279,7 +426,12 @@ impl FlunkiApp {
             flick: None,
             presses: Vec::new(),
             touch_seen: false,
+            thrown_at: -100.0,
+            aim_sent: (-100.0, Vec3::ZERO),
+            remote_aim: None,
+            remote_hand: Vec3::ZERO,
             aim_ball: Vec3::ZERO,
+            aim_t: -1.0,
             ring_r: 1.0,
             banner: None,
             ref_mouth: game::REF_POS,
@@ -288,7 +440,7 @@ impl FlunkiApp {
             space_down: false,
             hint: None,
             time: 0.0,
-            frame_list: DrawList::default(),
+            frame_data: None,
             cam_override: None,
             look_seed: 1,
             try_on: None,
@@ -304,14 +456,40 @@ impl FlunkiApp {
             train_res: None,
             train_over_t: 0.0,
             over_t: -1.0,
+            over_wait: None,
             lock_note: None,
+            news: None,
             menu: MatchMenu::None,
             frames: 0,
             t0,
             qm_sent: -10.0,
             emote_sent: -10.0,
             bubbles: Vec::new(),
+            rewards: Default::default(),
+            dust: Default::default(),
+            cine: None,
+            spect: Default::default(),
             qm_muted: false,
+            chat_in: String::new(),
+            chat_sent: -10.0,
+            chat_focus: false,
+            lobby_tab: 0,
+            profile_tab: 0,
+            tourney_pick: 0,
+            otourney_size: 8,
+            ad_closed: 0,
+            menu_arena: ArenaKey::Vondel,
+            menu_t: 0.0,
+            menu_seen: false,
+            menu_capture: false,
+            sweep: None,
+            sweep_capture: false,
+            intro_t: -1.0,
+            menu_swap: false,
+            otourney: None,
+            list_t: -100.0,
+            menu_rect: Rect::NOTHING,
+            patch_from,
             cpu_qm: None,
             reset_armed: 0.0,
             net: None,
@@ -320,6 +498,8 @@ impl FlunkiApp {
             net_retry: (0.0, 0),
             code_in: String::new(),
             stake: 0,
+            bet_kind: 0,
+            side_amt: 25,
             board: net::BOARD_RATING,
             board_pick: None,
             screen_rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0)),
@@ -336,6 +516,7 @@ impl FlunkiApp {
             scale_lock: false,
             scale_wait: (0.0, 0.0),
             scale_up_after: 0.0,
+            quality_slow: 0.0,
             no_anim: false,
             warmed: (0.0, 0.0),
             fly: None,
@@ -347,6 +528,11 @@ impl FlunkiApp {
             prog_synced: false,
             notes_told: Default::default(),
             open_t: 0.0,
+            notify_asked: false,
+            update_state: String::new(),
+            update_t: 0.0,
+            update_check: (0, 0.0),
+            served: None,
             bug_text: String::new(),
             last_sheet: Sheet::None,
             pending_join: None,
@@ -377,16 +563,43 @@ impl FlunkiApp {
 
     // ---------- starting and leaving ----------
     pub(crate) fn start(&mut self, mode: Mode) {
+        // a match of its own: no tournament on any more
+        if self.otourney.take().is_some() {
+            self.arena = ArenaKey::from_id(&self.save.arena);
+        }
+        if self.arena_random {
+            self.arena = self.random_arena();
+        }
+        self.start_with(mode, self.save.diff);
+    }
+    /// One of the arenas you've unlocked, at random.
+    pub(crate) fn random_arena(&self) -> ArenaKey {
+        let level = self.save.level();
+        let open: Vec<ArenaKey> = crate::arenas::PITCHES.iter().copied().filter(|k| level >= save::unlock_lv(save::Unlock::Arena(k.id()))).collect();
+        let k = (now_ms().to_bits() as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 40;
+        open.get(k as usize % open.len().max(1)).copied().unwrap_or(ArenaKey::Vondel)
+    }
+    fn start_with(&mut self, mode: Mode, diff: usize) {
         self.audio.unlock();
         self.leave_online();
         self.match_arena = self.arena;
         self.game.bounds = self.match_arena.bounds();
-        self.game.start_match(mode, self.save.diff);
+        self.game.grav = self.match_arena.gravity();
+        self.game.start_match(mode, diff);
         self.look_seed = now_ms().to_bits();
         self.after_start();
         self.stats_begin();
     }
     fn after_start(&mut self) {
+        // the kick-off: the camera tours the pitch (with TV graphics, the match-up), play holds, then the HUD
+        // comes in (not for drills, the tutorial or the match behind the menus)
+        let intro = self.game.mode != Mode::Demo && self.game.train.is_none() && self.game.tut.is_none();
+        self.intro_t = if intro { 0.0 } else { -1.0 };
+        // offline the kick-off holds play here; online the server holds it (its snapshots say how long)
+        if !self.game.mirror {
+            self.game.kickoff = if intro { game::KICKOFF } else { 0.0 };
+        }
+        self.cine = None;
         self.screen = Screen::Playing;
         self.sheet = Sheet::None;
         self.banner = None;
@@ -395,40 +608,201 @@ impl FlunkiApp {
         self.bubbles.clear();
         self.last_xp = None;
         self.over_t = -1.0;
+        self.over_wait = None;
         self.cam_snap = true;
         // cracking one open
         self.audio.play(Cue::CanOpen, crate::audio::Play { gain: 0.45, ..Default::default() });
+    }
+    /// The main menu's arena: `MENU_HOLD` s each, then the next one. The frame before it changes is kept
+    /// (`menu_capture`), and the new one sweeps in over it across a slanted seam (`menu_wipe`, drawn in
+    /// `gfx`'s final pass, the broadcast bar on the seam by `ui::menu_whip`). The camera just goes on round.
+    fn menu_turn(&mut self, dt: f32) {
+        self.menu_capture = false;
+        self.sweep_capture = false;
+        if let Some(t) = self.sweep.as_mut() {
+            *t += dt;
+            if *t >= CUT_SWEEP {
+                self.sweep = None;
+            }
+        }
+        if self.intro_t >= 0.0 {
+            self.intro_t += dt;
+            if self.intro_t > INTRO_DUR {
+                self.intro_t = -1.0;
+            }
+        }
+        if !(self.screen == Screen::Home && self.view == View::Menu) {
+            self.menu_t = 0.0;
+            self.menu_seen = false;
+            self.menu_swap = false;
+            return;
+        }
+        if self.menu_swap {
+            // the old picture was kept last frame: now the next place
+            self.menu_swap = false;
+            let list: Vec<ArenaKey> = crate::arenas::PITCHES.iter().copied().filter(|k| !(cfg!(target_arch = "wasm32") && *k == ArenaKey::Moon)).collect();
+            let at = list.iter().position(|k| *k == self.menu_arena).map_or(0, |i| i + 1);
+            self.menu_arena = list[at % list.len()];
+            self.menu_seen = true;
+            self.menu_t = MENU_HOLD;
+            return;
+        }
+        let was = self.menu_t;
+        self.menu_t += dt;
+        if was < MENU_HOLD && self.menu_t >= MENU_HOLD {
+            // keep this frame (the old place), change it the next
+            self.menu_t = MENU_HOLD;
+            self.menu_capture = true;
+            self.menu_swap = true;
+        }
+        if self.menu_t >= MENU_HOLD + MENU_STING {
+            self.menu_t = 0.0;
+        }
+    }
+    /// The sweep to the main menu's next arena: 0…1 while it goes, -1 outside it.
+    pub(crate) fn menu_wipe(&self) -> f32 {
+        let s = self.menu_t - MENU_HOLD;
+        if s <= 0.0 || self.menu_swap || self.menu_capture {
+            return -1.0;
+        }
+        (s / MENU_STING).min(1.0)
+    }
+    /// The seam of a sweep on now (the main menu's to its next arena, or TV graphics' between the cinematic
+    /// camera's shots), for the final pass and the bar on it: where it is at mid-height (0…1 across) and
+    /// how far it leans over the height (left of it the new picture). Smooth from a standstill to one.
+    pub(crate) fn seam(&self, w: f32, h: f32) -> Option<(f32, f32)> {
+        let u = if let Some(t) = self.sweep { t / CUT_SWEEP } else { self.menu_wipe() };
+        if !(0.0..1.0).contains(&u) {
+            return None;
+        }
+        let lean = 0.25 * h / w.max(1.0);
+        let margin = 60.0 / w.max(1.0);
+        let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+        Some((-lean * 0.5 - margin + (1.0 + lean + 2.0 * margin) * e, lean))
+    }
+    /// How long since a new arena came up behind the main menu (its name shows a moment), if one did.
+    pub(crate) fn menu_place_age(&self) -> Option<f32> {
+        let s = self.menu_t - MENU_HOLD;
+        if s > 0.0 && self.menu_seen {
+            return Some(s);
+        }
+        (self.menu_seen && s < 0.0).then_some(self.menu_t + MENU_STING)
+    }
+    // ---------- a tournament on your own ----------
+    /// A new tournament of `size` teams: you and the computer's, at the difficulty picked; its bracket next.
+    pub(crate) fn tourney_new(&mut self, size: u8) {
+        let me = format!("{}'s team", self.save.profile.name);
+        let t = net::Tourney::new(size, &[me], now_ms().to_bits() as u64 ^ self.look_seed);
+        self.otourney = Some((t, self.save.diff));
+        self.screen = Screen::Play;
+        self.step = PlayStep::Tourney;
+    }
+    /// Your next match: the computer's matches before it are decided by the dice; a random arena you've
+    /// unlocked; the final a notch harder.
+    pub(crate) fn tourney_play(&mut self) {
+        let mut rng = game::Rng::new(now_ms().to_bits() as u64);
+        let level = self.save.level();
+        let Some((t, diff)) = self.otourney.as_mut() else { return };
+        let diff = *diff;
+        while t.champion.is_none() && t.playing.is_none() {
+            let pending = t.pending();
+            if let Some(&m) = pending.iter().find(|(a, b)| *a == 0 || *b == 0) {
+                for &(x, y) in pending.iter().filter(|(a, b)| *a != 0 && *b != 0) {
+                    t.record(x, y, if rng.f() < 0.5 { x } else { y });
+                }
+                t.playing = Some(m);
+            } else if let Some(&(x, y)) = pending.first() {
+                t.record(x, y, if rng.f() < 0.5 { x } else { y });
+            } else {
+                break;
+            }
+        }
+        let Some((a, b)) = t.playing else { return };
+        let opp = if a == 0 { b } else { a };
+        let name = net::TOURNEY_NAMES.iter().find(|n| **n == t.names[opp as usize]).copied();
+        let final_ = t.round + 1 == t.rounds();
+        let (title, sub) = (t.round_name().to_string(), format!("vs {}", t.names[opp as usize]));
+        let open: Vec<ArenaKey> = crate::arenas::PITCHES.iter().copied().filter(|k| level >= save::unlock_lv(save::Unlock::Arena(k.id()))).collect();
+        self.arena = open[(rng.f() * open.len() as f32) as usize % open.len().max(1)];
+        self.start_with(Mode::Cpu, (diff + final_ as usize).min(2));
+        if let Some(n) = name {
+            self.game.teams[1].name = n;
+        }
+        self.banner = Some((game::Banner { title, sub, dur: 2.4, straf: false }, 0.0));
+    }
+    /// A tournament match is over: the bracket moves on. Out of it, or champions: the rest is decided and
+    /// the tournament pays (XP here, coins from the server).
+    fn tourney_result(&mut self, winner: usize) {
+        let Some((t, _)) = self.otourney.as_mut() else { return };
+        let Some((a, b)) = t.playing else { return };
+        let opp = if a == 0 { b } else { a };
+        t.record(a, b, if winner == 0 { 0 } else { opp });
+        if t.alive(0) && t.champion.is_none() {
+            return;
+        }
+        let mut rng = game::Rng::new(now_ms().to_bits() as u64);
+        while t.champion.is_none() {
+            let Some((x, y)) = t.pending().first().copied() else { break };
+            t.record(x, y, if rng.f() < 0.5 { x } else { y });
+        }
+        let (wins, champ, size) = (t.wins(0), t.champion == Some(0), t.size);
+        if self.save.locked() {
+            return;
+        }
+        let xp = wins * 40 + if champ { size as u32 * 25 } else { 0 };
+        if xp > 0 {
+            let r = self.save.add_xp(xp, vec![format!("Tournament {xp}")]);
+            self.reward(Reward::Xp { n: r.gain }, String::new());
+        }
+        let diff = self.otourney.as_ref().map_or(1, |o| o.1) as u32;
+        self.earn(net::EARN_TOURNEY, wins | (size as u32) << 8 | if champ { 0x10000 } else { 0 } | diff.min(2) << 17);
+    }
+    /// Done with the tournament: the arena you'd picked back.
+    pub(crate) fn tourney_done(&mut self) {
+        self.otourney = None;
+        self.arena = ArenaKey::from_id(&self.save.arena);
+    }
+    /// Coins for playing on your own: the server decides (`ToServer::Earn`).
+    fn earn(&mut self, kind: u8, a: u32) {
+        if self.save.online() && self.social.ready {
+            self.social.send(ToServer::Earn { kind, a });
+        }
     }
     pub(crate) fn start_tutorial(&mut self) {
         self.audio.unlock();
         self.leave_online();
         self.match_arena = ArenaKey::Vondel;
         self.game.bounds = None;
+        self.game.grav = game::G;
         self.game.start_tutorial();
         self.after_start();
         self.stats_cur = None;
     }
     pub(crate) fn start_drill(&mut self, k: Drill) {
         self.audio.unlock();
-        if matches!(self.shown_arena(), ArenaKey::Hub | ArenaKey::Gym) {
+        // from the clubhouse only: in the hall already (RESTART, or again from the results) there's no door to go through
+        if self.shown_arena() == ArenaKey::Hub {
             // walk through the door into the training hall
             self.fly = Some((0.0, self.cam_pos, self.cam_look, true));
         }
         self.leave_online();
         self.match_arena = ArenaKey::Gym;
         self.game.bounds = ArenaKey::Gym.bounds();
+        self.game.grav = game::G;
         self.game.begin_train(k);
         self.after_start();
         self.stats_cur = None;
         self.train_res = None;
     }
     pub(crate) fn go_home(&mut self, v: View) {
+        self.cine = None;
         if v == View::Club && self.shown_arena() == ArenaKey::Gym {
             self.fly = Some((0.0, self.cam_pos, self.cam_look, false));
         }
         self.leave_online();
         self.game.to_menu();
         self.game.bounds = None;
+        self.game.grav = game::G;
         self.view = v;
         self.screen = Screen::Home;
         self.sheet = Sheet::None;
@@ -444,9 +818,10 @@ impl FlunkiApp {
     pub(crate) fn shown_arena(&self) -> ArenaKey {
         let home = if self.view == View::Club { ArenaKey::Hub } else { ArenaKey::Vondel };
         match self.screen {
+            Screen::Home if self.view == View::Menu => self.menu_arena,
             Screen::Home => home,
             Screen::Play => match self.step {
-                PlayStep::Choose => home,
+                PlayStep::Choose | PlayStep::Tourney => home,
                 PlayStep::Online => match self.net.as_ref() {
                     Some(n) if n.in_room && !n.host() => ArenaKey::from_id(&n.arena),
                     Some(n) if n.in_room => self.arena,
@@ -522,6 +897,11 @@ impl FlunkiApp {
                     }
                 }
                 out[0][0] = Self::look_of(&me, &self.my_wear(), 0);
+                // offline your team is all yours: your beer, your ball
+                for i in 0..3 {
+                    out[0][i].beer = self.save.my_beer();
+                    out[0][i].ball = self.save.my_ball();
+                }
             }
             Mode::Online => {
                 if let Some(n) = self.net.as_ref() {
@@ -542,6 +922,9 @@ impl FlunkiApp {
                                     lk = Self::look_of(&o.look, &o.wear, i);
                                     lk.shirt = scene::player_look(col, i, 0).shirt;
                                 }
+                                // whoever works a player, theirs is the beer and the ball
+                                lk.beer = o.beer;
+                                lk.ball = o.ball;
                             }
                             out[t][i] = lk;
                         }
@@ -592,11 +975,29 @@ impl FlunkiApp {
         // once thrown, `idx` is the next thrower already: a teammate's, when people share a team
         let threw_mine = g.thrown_by.map_or(false, |(t, i)| g.my_players[t][i]);
         if g.state == State::Flight && threw_mine {
+            // a moment from where you threw: how it went, then back to follow it
+            if let Some((t0, i0)) = g.thrown_by.filter(|_| self.time - self.thrown_at < OWN_HOLD as f64) {
+                let p = g.teams[t0].players[i0].pos;
+                return (vec3(p.x, 1.66, p.z + g.teams[t0].side * 0.05), vec3(0.0, 0.2, 0.0));
+            }
             let bx = g.ball.x;
             return (vec3(bx * 0.4, 2.3, g.teams[g.turn].side * (game::LINE + 1.6)), vec3(bx * 0.5, 0.3, 0.0));
         }
         if matches!(g.state, State::Aim | State::CpuAim | State::Flight) {
             return (vec3(2.4 * s, 4.6, s * 11.8), vec3(0.0, 0.2, -s * 1.4));
+        }
+        // the whistle: up close to the winners celebrating, slowly going round them; with the results up
+        // (at the bottom of the screen) they're kept in the top half
+        if let (State::Over, Some(wn)) = (g.state, g.win) {
+            let ps: Vec<Vec3> = g.teams[wn].players.iter().map(|p| p.pos).collect();
+            let c = ps.iter().copied().sum::<Vec3>() / ps.len().max(1) as f32;
+            let spread = ps.iter().map(|p| p.distance(c)).fold(0.0, f32::max);
+            let toward = vec3(-c.x, 0.0, -c.z).normalize_or(vec3(0.0, 0.0, -g.teams[wn].side));
+            let a = (t * 0.22).sin() * 0.45;
+            let dir = vec3(toward.x * a.cos() - toward.z * a.sin(), 0.0, toward.x * a.sin() + toward.z * a.cos());
+            let d = (3.6 + spread * 1.1) * if portrait { 1.25 } else { 1.0 };
+            let low = if self.screen == Screen::Over { if portrait { -0.9 } else { -0.2 } } else { 0.95 };
+            return (c + dir * d + vec3(0.0, 1.75, 0.0), c + vec3(0.0, low, 0.0));
         }
         (vec3(0.0, if portrait { 11.0 } else { 8.0 }, s * if portrait { 11.5 } else { 11.0 }), vec3(0.0, 0.0, -s * 0.6))
     }
@@ -645,6 +1046,13 @@ impl FlunkiApp {
         self.screen == Screen::Playing && matches!(g.mode, Mode::Cpu | Mode::Online) && g.train.is_none() && g.tut.is_none()
     }
     pub(crate) fn controls(&self, sr: Rect) -> Vec<Ctl> {
+        let mut v = self.all_controls(sr);
+        if self.cine_clean() {
+            v.retain(|c| matches!(c.kind, CtlKind::Drink(_) | CtlKind::Pad(..) | CtlKind::Cine));
+        }
+        v
+    }
+    fn all_controls(&self, sr: Rect) -> Vec<Ctl> {
         let mut v = Vec::new();
         if self.screen != Screen::Playing {
             return v;
@@ -673,7 +1081,11 @@ impl FlunkiApp {
         }
         if self.qm_available() {
             v.push(Ctl { kind: CtlKind::Qm, rect: Rect::from_center_size(pos2(sr.left() + 40.0, y), vec2(52.0, 52.0)), round: true });
-            v.push(Ctl { kind: CtlKind::Emote, rect: Rect::from_center_size(pos2(sr.left() + 40.0, y - 62.0), vec2(52.0, 52.0)), round: true });
+            // emotes need a player of your own to do them; a spectator has cameras of their own
+            if !self.spectating() {
+                v.push(Ctl { kind: CtlKind::Cine, rect: crate::ui::cine_btn(sr), round: true });
+                v.push(Ctl { kind: CtlKind::Emote, rect: Rect::from_center_size(pos2(sr.left() + 40.0, y - 62.0), vec2(52.0, 52.0)), round: true });
+            }
         }
         v
     }
@@ -757,6 +1169,7 @@ impl FlunkiApp {
         self.game.start_sneak();
     }
     fn act_throw(&mut self, spec: ThrowSpec) {
+        self.thrown_at = self.time;
         if self.game.mirror {
             if self.game.net_pause.is_some() {
                 self.hint = Some(("The match is paused".into(), 1.4));
@@ -773,7 +1186,14 @@ impl FlunkiApp {
 
     fn press(&mut self, id: u64, p: Pos2, sr: Rect) {
         self.audio.unlock();
-        if self.screen != Screen::Playing || self.sheet != Sheet::None || self.menu != MatchMenu::None {
+        if self.screen != Screen::Playing || self.sheet != Sheet::None {
+            return;
+        }
+        // an open chat or emote menu: a tap anywhere else closes it
+        if self.menu != MatchMenu::None {
+            if !self.menu_rect.contains(p) {
+                self.menu = MatchMenu::None;
+            }
             return;
         }
         if let Some(k) = self.hit(sr, p) {
@@ -798,11 +1218,15 @@ impl FlunkiApp {
                     self.menu = MatchMenu::Emotes;
                     self.presses.push((id, PressUse::Other));
                 }
+                CtlKind::Cine => {
+                    self.cine_toggle();
+                    self.presses.push((id, PressUse::Other));
+                }
             }
             return;
         }
         if self.game.local_aiming() && p.y > sr.top() + sr.height() * 0.35 && self.flick.is_none() {
-            self.flick = Some(Flick { pts: vec![(self.time * 1000.0, p)], cur: p, s: p, prev_ang: None, acc: 0.0, armed: 0, spin_vis: 0.0 });
+            self.flick = Some(Flick { pts: vec![(self.time * 1000.0, p)], cur: p, s: p, prev_ang: None, acc: 0.0, spin: 0.0, spin_vis: 0.0 });
             self.presses.push((id, PressUse::Flick));
         }
     }
@@ -814,8 +1238,13 @@ impl FlunkiApp {
         let now = self.time * 1000.0;
         let mut spin = false;
         if let Some(f) = self.flick.as_mut() {
+            // points come a frame at a time: several moves in one frame are one point, where the finger got to
             let tt = f.pts.last().map_or(now, |l| l.0.max(now));
-            f.pts.push((tt, p));
+            let n = f.pts.len();
+            match f.pts.last_mut() {
+                Some(l) if n > 1 && l.0 >= tt => l.1 = p,
+                _ => f.pts.push((tt, p)),
+            }
             while f.pts.len() > 2 && tt - f.pts[0].0 > 400.0 {
                 f.pts.remove(0);
             }
@@ -826,15 +1255,16 @@ impl FlunkiApp {
                     let da = game::wrap_a(ang - pa);
                     if da.abs() < 1.1 {
                         f.acc += da;
+                        // the finger going round puts spin on the ball (the other way takes it off)
+                        let before = f.spin.abs();
+                        f.spin = (f.spin + da / std::f32::consts::TAU * SPIN_PER_TURN).clamp(-1.0, 1.0);
+                        if before < SPIN_CURVE && f.spin.abs() >= SPIN_CURVE {
+                            spin = true;
+                        }
                     }
                 }
                 f.prev_ang = Some(ang);
                 f.s = p;
-                let armed = if f.acc.abs() > std::f32::consts::TAU { f.acc.signum() as i32 } else { 0 };
-                if armed != 0 && f.armed == 0 {
-                    spin = true;
-                }
-                f.armed = armed;
             }
             f.cur = p;
         }
@@ -858,13 +1288,23 @@ impl FlunkiApp {
         }
         let now = self.time * 1000.0;
         let last = *f.pts.last().unwrap();
-        let mut first = *f.pts.iter().find(|p| last.0 - p.0 <= 85.0).unwrap_or(&f.pts[0]);
-        if first.0 == last.0 && f.pts.len() > 1 {
-            first = *f.pts.iter().rev().find(|p| p.0 < last.0).unwrap_or(&f.pts[0]);
-        }
-        let dt = ((last.0 - first.0) / 1000.0).max(0.016) as f32;
-        let vx = (last.1.x - first.1.x) / dt;
-        let vy = (last.1.y - first.1.y) / dt;
+        // the flick's speed over its last WIN ms, whatever the frame rate: where the finger was then, along
+        // its path between the frames either side (or where it went down, for a quicker flick), and never
+        // quicker than a frame (a whole flick inside one frame took that frame, not no time)
+        const WIN: f64 = 80.0;
+        let t0 = last.0 - WIN;
+        let (ft, fp) = match f.pts.iter().rposition(|p| p.0 <= t0) {
+            Some(k) if k + 1 < f.pts.len() => {
+                let (a, b) = (f.pts[k], f.pts[k + 1]);
+                let u = ((t0 - a.0) / (b.0 - a.0).max(1e-6)).clamp(0.0, 1.0) as f32;
+                (t0, a.1 + (b.1 - a.1) * u)
+            }
+            _ => f.pts[0],
+        };
+        let frame = (self.fps_dt as f64 * 1000.0).clamp(8.0, 100.0);
+        let dt = ((last.0 - ft).max(frame) / 1000.0) as f32;
+        let vx = (last.1.x - fp.x) / dt;
+        let vy = (last.1.y - fp.y) / dt;
         let h = sr.height();
         if -vy < h * 0.9 || now - last.0 > 220.0 {
             self.hint = Some(("Flick it: swipe the ball up fast to throw".into(), 1.4));
@@ -885,7 +1325,7 @@ impl FlunkiApp {
             yaw += game::wrap_a((-b.x).atan2(-b.z) - yaw) * 0.6;
             dist += ((b.x * b.x + b.z * b.z).sqrt() - 0.25 - dist) * 0.5;
         }
-        self.act_throw(ThrowSpec { origin: b, yaw, dist, curve: -(f.armed as f32), ring: game::ring_idx(self.ring_r) });
+        self.act_throw(ThrowSpec { origin: b, yaw, dist, curve: -f.spin, ring: game::ring_idx(self.ring_r) });
         self.hint = None;
     }
 
@@ -943,11 +1383,20 @@ impl FlunkiApp {
             egui::Key::ArrowLeft if pressed && !repeat => self.act_pad(t, Foot::L),
             egui::Key::ArrowRight if pressed && !repeat => self.act_pad(t, Foot::R),
             egui::Key::S if pressed && !repeat => self.act_sneak(),
+            egui::Key::Enter if pressed && !repeat && self.game.mode == Mode::Online => {
+                self.menu = MatchMenu::Chat;
+                self.chat_focus = true;
+            }
             _ => {}
         }
     }
     /// Escape or the phone's back button: close what's open, step back one screen.
     pub(crate) fn back(&mut self) -> bool {
+        if self.cine.is_some() && !self.spectating() {
+            self.cine = None;
+            self.cam_snap = true;
+            return true;
+        }
         if self.menu != MatchMenu::None {
             self.menu = MatchMenu::None;
             return true;
@@ -982,6 +1431,53 @@ impl FlunkiApp {
             }
         }
         true
+    }
+
+    /// From a finished online match back to the room's lobby.
+    pub(crate) fn to_lobby(&mut self) {
+        self.cine = None;
+        self.game.to_menu();
+        self.game.bounds = None;
+        self.game.grav = game::G;
+        self.screen = Screen::Play;
+        self.step = PlayStep::Online;
+        self.view = View::Menu;
+        self.menu = MatchMenu::None;
+        self.banner = None;
+        self.stats_cur = None;
+        self.cam_snap = true;
+    }
+
+    /// Show a reward when it's its turn.
+    pub(crate) fn reward(&mut self, r: Reward, why: String) {
+        if self.rewards.len() < 6 {
+            self.rewards.push_back((r, why, 0.0));
+        }
+    }
+
+    // ---------- cinematic mode ----------
+    /// Cinematic mode on or off, in a match.
+    pub(crate) fn cine_toggle(&mut self) {
+        if self.cine.take().is_none() {
+            self.cine = Some(crate::cine::Cine::new(now_ms() as u32));
+        } else {
+            self.cam_snap = true;
+        }
+    }
+    /// Cinematic mode is on: only DRINK and the run pads stay on screen, nothing marks up the world. Your own
+    /// throw too (the camera is yours then, to aim by, but the screen stays clean: the ball and a flick).
+    pub(crate) fn cine_clean(&self) -> bool {
+        self.cine.is_some() && !self.spectating()
+    }
+    /// A spectator's camera.
+    pub(crate) fn spect_mode(&mut self, m: SpecMode) {
+        if m == SpecMode::Free && self.spect.mode != SpecMode::Free {
+            self.spect.take_over(self.cam_pos, self.cam_look);
+        }
+        if m != SpecMode::Director {
+            self.cine = None;
+        }
+        self.spect.mode = m;
     }
 
     // ---------- quick messages ----------
@@ -1040,7 +1536,7 @@ impl FlunkiApp {
     /// A member's team and the players with their name over them (all three offline).
     fn players_of(&self, id: u32) -> Option<(usize, game::Who)> {
         let n = self.net.as_ref()?;
-        let m = n.members.iter().find(|m| m.id == id)?;
+        let m = n.members.iter().find(|m| m.id == id && m.team < net::SPECTATOR)?;
         let t = m.team as usize;
         Some((t, net::owned(&n.members, t, id)))
     }
@@ -1069,27 +1565,57 @@ impl FlunkiApp {
         }
         !free.is_empty()
     }
-    /// Show (and say) a quick message. `from` is a member id online; None means this player offline.
-    pub(crate) fn show_qm(&mut self, from: Option<u32>, i: usize) {
-        let (t, p, voice_ix) = match (self.game.mode, from, self.net.as_ref()) {
+    /// Say something typed to everyone in the room (lobby or match): in the chat, and over your player.
+    pub(crate) fn send_chat(&mut self) {
+        let text = flunkiebal_core::proto::clean_chat(&self.chat_in);
+        if text.is_empty() || self.time - self.chat_sent < 0.45 {
+            return;
+        }
+        let now = self.time;
+        let Some(n) = self.net.as_mut().filter(|n| n.in_room) else { return };
+        self.chat_sent = now;
+        self.chat_in.clear();
+        n.send(ToServer::Chat { text: text.clone() });
+        let me = n.id;
+        n.said(me, text.clone(), now);
+        crate::audio::ui(Cue::Pop);
+        self.show_chat(me, text);
+    }
+    /// A typed message over the player of whoever said it, in a match.
+    pub(crate) fn show_chat(&mut self, from: u32, text: String) {
+        if !matches!(self.screen, Screen::Playing | Screen::Paused | Screen::Over) || self.game.mode != Mode::Online {
+            return;
+        }
+        let Some((t, p, _)) = self.bubble_spot(Some(from)) else { return };
+        self.bubbles.retain(|b| !(b.t == t && b.i == p));
+        let b = Bubble { t, i: p, msg: 0, text: Some(text), life: 0.0 };
+        self.bubbles.push(Bubble { life: b.dur(), ..b });
+    }
+    /// Which player a member's bubble goes over (and their voice): their own player, the one still on the
+    /// pitch if they can. Offline, this player's.
+    fn bubble_spot(&self, from: Option<u32>) -> Option<(usize, usize, usize)> {
+        match (self.game.mode, from, self.net.as_ref()) {
             (Mode::Online, Some(id), Some(n)) => {
-                let Some(m) = n.members.iter().find(|m| m.id == id) else { return };
+                let m = n.members.iter().find(|m| m.id == id)?;
                 if self.qm_muted && id != n.id {
-                    return;
+                    return None;
                 }
                 let voice = m.look[4] as usize;
-                let Some((t, who)) = self.players_of(id) else { return };
-                // over their own player, the one still on the pitch if they can
+                let (t, who) = self.players_of(id)?;
                 let k = (0..3).find(|&i| who[i] && !self.game.teams[t].out[i]).or_else(|| (0..3).find(|&i| who[i])).unwrap_or(0);
-                (t, k, voice)
+                Some((t, k, voice))
             }
-            _ => (0, 0, self.save.profile.voice),
-        };
+            _ => Some((0, 0, self.save.profile.voice)),
+        }
+    }
+    /// Show (and say) a quick message. `from` is a member id online; None means this player offline.
+    pub(crate) fn show_qm(&mut self, from: Option<u32>, i: usize) {
+        let Some((t, p, voice_ix)) = self.bubble_spot(from) else { return };
         self.add_bubble(t, p, i, voice_ix);
     }
     pub(crate) fn add_bubble(&mut self, t: usize, p: usize, i: usize, voice_ix: usize) {
         self.bubbles.retain(|b| !(b.t == t && b.i == p));
-        self.bubbles.push(Bubble { t, i: p, msg: i, life: 2.6 });
+        self.bubbles.push(Bubble { t, i: p, msg: i, text: None, life: 2.6 });
         if self.save.settings.voices && (cfg!(target_arch = "wasm32") || cfg!(target_os = "android")) {
             let (txt, lang) = voice::QM_SAY[i % 9];
             let (_, pitch, rate) = save::VOICES[voice_ix % 4];
@@ -1237,6 +1763,7 @@ impl FlunkiApp {
             self.save.matches.drain(..extra);
         }
         self.last_xp = Some(self.save.add_xp(n, parts));
+        self.reward(Reward::Xp { n }, String::new());
         self.level_sound(2.6);
     }
     /// Up a level: bells, once the results are on screen.
@@ -1267,6 +1794,11 @@ impl FlunkiApp {
         }
         let parts = if rec { vec!["Drill 25".to_string(), "Record 25".to_string()] } else { vec!["Drill 25".to_string()] };
         self.last_xp = Some(self.save.add_xp(if rec { 50 } else { 25 }, parts));
+        self.earn(net::EARN_DRILL, rec as u32);
+        // the drill's leaderboard: our best (also one set before we were online)
+        if let Some(best) = self.save.train_pb[k.idx()].filter(|_| self.save.online() && self.social.ready) {
+            self.social.send(ToServer::Drill { kind: k.idx() as u8, v: best });
+        }
         self.level_sound(1.2);
         self.train_res = Some((k, v, note, rec, prev));
         self.save.store();
@@ -1337,15 +1869,45 @@ impl FlunkiApp {
         }
         let (name, look, me) = (self.save.profile.name.clone(), self.my_look(), self.account_here());
         let wear = self.my_wear();
-        self.net.as_mut().unwrap().send(ToServer::Host { v: net::PROTOCOL, name, look, me, wear });
+        self.net.as_mut().unwrap().send(ToServer::Host { v: net::PROTOCOL, name, look, me, wear, beer: self.save.my_beer(), ball: self.save.my_ball() });
     }
+    /// Join a room; one whose match is already on (or full) seats you as a spectator.
     pub(crate) fn net_join(&mut self, code: &str) {
+        self.net_enter(code, false);
+    }
+    /// Come in to watch.
+    pub(crate) fn net_watch(&mut self, code: &str) {
+        self.net_enter(code, true);
+    }
+    fn net_enter(&mut self, code: &str, watch: bool) {
         if !self.net_connect() {
             return;
         }
         let (name, look, me) = (self.save.profile.name.clone(), self.my_look(), self.account_here());
         let wear = self.my_wear();
-        self.net.as_mut().unwrap().send(ToServer::Join { v: net::PROTOCOL, code: code.to_string(), name, look, me, wear });
+        self.net.as_mut().unwrap().send(ToServer::Join { v: net::PROTOCOL, code: code.to_string(), name, look, me, wear, beer: self.save.my_beer(), ball: self.save.my_ball(), watch });
+    }
+    /// Watching this room's match (not playing in it).
+    pub(crate) fn spectating(&self) -> bool {
+        self.game.mode == Mode::Online && self.net.as_ref().is_some_and(|n| n.in_room && n.members.iter().any(|m| m.id == n.id && m.team >= net::SPECTATOR))
+    }
+    /// Look for a match with whoever else is (matchmaking).
+    pub(crate) fn net_queue(&mut self) {
+        if !self.net_connect() {
+            return;
+        }
+        let (name, look, me) = (self.save.profile.name.clone(), self.my_look(), self.account_here());
+        let (wear, beer, ball) = (self.my_wear(), self.save.my_beer(), self.save.my_ball());
+        let now = self.time;
+        let n = self.net.as_mut().unwrap();
+        n.queued = Some((1, now));
+        n.send(ToServer::Queue { v: net::PROTOCOL, name, look, me, wear, beer, ball });
+    }
+    pub(crate) fn net_unqueue(&mut self) {
+        if let Some(n) = self.net.as_mut() {
+            n.queued = None;
+            n.send(ToServer::Unqueue);
+        }
     }
     pub(crate) fn net_list(&mut self) {
         if !self.net_connect() {
@@ -1360,6 +1922,8 @@ impl FlunkiApp {
         }
     }
     pub(crate) fn leave_online(&mut self) {
+        // a new room starts as an ordinary match
+        self.tourney_pick = 0;
         if let Some(n) = self.net.as_mut() {
             if n.in_room {
                 n.send(ToServer::Leave);
@@ -1377,9 +1941,27 @@ impl FlunkiApp {
         self.game.net_pause = None;
         self.game.pred = Default::default();
     }
+    /// Join a tournament team in the lobby.
+    pub(crate) fn net_squad(&mut self, sq: u8) {
+        if let Some(n) = self.net.as_mut() {
+            n.send(ToServer::Squad { squad: sq });
+        }
+    }
     pub(crate) fn net_set_team(&mut self, t: u8) {
         if let Some(n) = self.net.as_mut() {
             n.send(ToServer::Team { team: t });
+        }
+    }
+    /// Say yes (or no) to the bet on the table.
+    pub(crate) fn bet_agree(&mut self, yes: bool) {
+        if let Some(n) = self.net.as_mut() {
+            n.send(ToServer::BetAgree { yes });
+        }
+    }
+    /// Back a team (0 coins: take it back).
+    pub(crate) fn side_bet(&mut self, team: u8, coins: u32) {
+        if let Some(n) = self.net.as_mut() {
+            n.send(ToServer::SideBet { team, coins });
         }
     }
     /// Host: ask the server to start (or restart) the match.
@@ -1412,10 +1994,10 @@ impl FlunkiApp {
         self.net_err = msg;
     }
     fn social_poll(&mut self) {
-        let status = match self.net.as_ref() {
-            Some(n) if n.in_room && n.phase == net::PHASE_PLAYING => net::STATUS_MATCH,
-            Some(n) if n.in_room => net::STATUS_LOBBY,
-            _ => net::STATUS_FREE,
+        let (status, room) = match self.net.as_ref() {
+            Some(n) if n.in_room && n.phase == net::PHASE_PLAYING => (net::STATUS_MATCH, n.code.clone()),
+            Some(n) if n.in_room => (net::STATUS_LOBBY, n.code.clone()),
+            _ => (net::STATUS_FREE, String::new()),
         };
         let url = save::server();
         // never a new account by just connecting: logged out, the connection waits for a login; a
@@ -1432,7 +2014,7 @@ impl FlunkiApp {
         }
         let (code, secret) = if self.save.account.0 == url { (self.save.account.1.clone(), self.save.account.2.clone()) } else { (String::new(), String::new()) };
         let name = self.save.profile.name.clone();
-        for got in self.social.poll(self.time, &url, (&code, &secret), &name, status, only) {
+        for got in self.social.poll(self.time, &url, (&code, &secret), &name, (status, &room), only) {
             match got {
                 Got::Me { code: c, secret: s, user, name } => {
                     // with a password, the save keeps the username as typed: it's the player's name
@@ -1461,11 +2043,10 @@ impl FlunkiApp {
                         self.save.store();
                     }
                     if gain != 0 {
-                        let title = if gain > 0 { format!("+{gain} coins") } else { format!("{gain} coins") };
-                        self.banner = Some((game::Banner { title, sub: why, dur: 2.2, straf: false }, 0.0));
-                        crate::audio::ui(if gain > 0 { Cue::Chime } else { Cue::Pop });
+                        self.reward(Reward::Coins { n: gain, total: coins }, why);
                     }
                 }
+                Got::Rating { mmr, delta } => self.reward(Reward::Mmr { mmr, delta }, String::new()),
                 Got::LoggedOut => {
                     self.save.log_out();
                     self.name_edit = self.save.profile.name.clone();
@@ -1534,6 +2115,14 @@ impl FlunkiApp {
         let Some(i) = self.social.invite.take() else { return };
         self.join_invited(&i.room);
     }
+    /// Off to a friend's room from the friends list: watch their match, or join their lobby.
+    pub(crate) fn go_to_room(&mut self, room: &str, watch: bool) {
+        self.join_invited(room);
+        if watch && self.pending_join.is_none() {
+            // `join_invited` asked to join (a running match seats you as a spectator anyway): say so outright
+            self.net_watch(room);
+        }
+    }
     /// Off to an invite's room, from wherever we are (a match too: a tapped notification).
     fn join_invited(&mut self, room: &str) {
         if !self.save.online() {
@@ -1548,6 +2137,7 @@ impl FlunkiApp {
         self.leave_online();
         self.game.to_menu();
         self.game.bounds = None;
+        self.game.grav = game::G;
         self.view = View::Menu;
         self.sheet = Sheet::None;
         self.screen = Screen::Play;
@@ -1556,18 +2146,83 @@ impl FlunkiApp {
     }
 
     // ---------- notifications, updates, bug reports ----------
-    /// The server has a newer build than this one.
+    /// A newer build is out, where this one gets it from: the server names the newest, but on a phone
+    /// only an APK on the website that may be newer counts (`android::update_check`), and in a browser
+    /// only a page that's really served (reloading gives no other).
     pub(crate) fn outdated(&self) -> bool {
-        self.social.latest > net::APP_BUILD
+        if self.social.latest <= net::APP_BUILD {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        return !matches!(self.update_state.as_str(), "check" | "stale");
+        #[cfg(target_arch = "wasm32")]
+        return self.served.map_or(false, |b| b > net::APP_BUILD);
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        true
+    }
+    /// How getting the newest build goes, on a phone (see `android::update_state`).
+    pub(crate) fn update_state(&self) -> &str {
+        &self.update_state
     }
     /// Get the newest version: on a phone the APK is downloaded and installed, in a browser the page is
-    /// loaded again (the server always has the newest).
+    /// loaded again, fresh.
     pub(crate) fn update_app(&mut self) {
         #[cfg(target_os = "android")]
-        crate::android::update(net::APK_URL);
+        {
+            crate::android::update(net::APK_URL, self.social.latest);
+            self.update_state = crate::android::update_state();
+        }
         #[cfg(target_arch = "wasm32")]
-        if let Some(w) = web_sys::window() {
-            let _ = w.location().reload();
+        if !web_reload(self.served.unwrap_or(self.social.latest), false) {
+            if let Some(w) = web_sys::window() {
+                let _ = w.location().reload();
+            }
+        }
+    }
+    /// When the server names a newer build: is it there to be had yet? Asked again now and then, since
+    /// the website or the page may catch up. In a browser the game reloads by itself for a newer page
+    /// when nobody's playing: in a tab in the background, or on the main menu.
+    fn update_poll(&mut self) {
+        let latest = self.social.latest;
+        if latest <= net::APP_BUILD {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            if self.update_check.0 != latest || self.time - self.update_check.1 > 600.0 {
+                self.update_check = (latest, self.time);
+                crate::android::update_check(net::APK_URL, latest);
+            }
+            if self.time - self.update_t > 0.25 {
+                self.update_t = self.time;
+                self.update_state = crate::android::update_state();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.served.map_or(true, |b| b <= net::APP_BUILD) && (self.update_check.0 != latest || self.time - self.update_check.1 > 60.0) {
+                self.update_check = (latest, self.time);
+                if !web_call("flunkiCheckBuild") {
+                    // a page without the check (the single-file one): the server's word it is
+                    self.served = Some(latest);
+                }
+            }
+            if self.time - self.update_t > 0.5 {
+                self.update_t = self.time;
+                if let Some(b) = web_served_build() {
+                    if self.served != Some(b) {
+                        log_str(&format!("update: the server has build {latest}, the page served is build {b}"));
+                    }
+                    self.served = Some(b);
+                }
+                let in_room = self.net.as_ref().map_or(false, |n| n.in_room);
+                let hidden = web_sys::window().and_then(|w| w.document()).map_or(false, |d| d.hidden());
+                let idle = SCREEN.with(|c| c.get()) == 0;
+                if self.outdated() && !in_room && (hidden || idle) {
+                    self.save.store();
+                    web_reload(self.served.unwrap_or(latest), true);
+                }
+            }
         }
     }
     /// An invite link for the room we're in: the share sheet on a phone, the browser's own where it has
@@ -1594,7 +2249,52 @@ impl FlunkiApp {
         }
     }
     /// Notifications: who the phone checks for in the background, what came in, and what was tapped.
+    /// Pick a new profile picture: the phone's picker; in a browser the page already opened its own during
+    /// the tap (`ui::PIC_RECTS`); on the desktop, debug `pic:/path.png`.
+    pub(crate) fn pick_pic(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::android::pick_pic();
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        {
+            self.hint = Some(("On the desktop: debug pic:/path/to.png".into(), 2.5));
+        }
+    }
+    /// A picked profile picture, from the phone or the page: up to the server with it.
+    fn pic_poll(&mut self) {
+        #[cfg(target_os = "android")]
+        let got = crate::android::take_pic();
+        #[cfg(target_arch = "wasm32")]
+        let got = web_take_pic();
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        let got: Option<String> = None;
+        if let Some(png) = got {
+            self.set_pic(png);
+        }
+    }
+    pub(crate) fn set_pic(&mut self, png: String) {
+        if !png.is_empty() && !net::pic_ok(&png) {
+            self.hint = Some(("That picture didn't work, try another".into(), 2.5));
+            return;
+        }
+        if !(self.save.online() && self.social.ready) {
+            self.hint = Some(("Log in to set a picture".into(), 2.5));
+            return;
+        }
+        self.social.send(ToServer::Pic { png: png.clone() });
+        // ours at once; the server's answer brings its revision
+        let code = self.social.code.clone();
+        match net::b64_decode(&png).filter(|b| !b.is_empty()) {
+            Some(b) => {
+                let rev = self.social.pics.get(&code).map_or(0, |p| p.rev);
+                self.social.pics.insert(code, crate::social::Pic { rev, png: b, tex: None });
+            }
+            None => {
+                self.social.pics.remove(&code);
+            }
+        }
+    }
     fn notes_poll(&mut self) {
+        self.pic_poll();
         // an invite link that came while logged out: now that we may, off to that room
         if self.save.online() && self.social.ready {
             if let Some(code) = self.pending_join.take() {
@@ -1603,51 +2303,85 @@ impl FlunkiApp {
         }
         let notes = std::mem::take(&mut self.social.notes);
         let on = self.save.settings.notify && self.save.online();
+        // once a little after startup, on the main menu (not over the splash or a match): may we?
+        if on && !self.notify_asked && self.time > 4.0 && SCREEN.with(|c| c.get()) == 0 {
+            self.notify_asked = true;
+            #[cfg(target_os = "android")]
+            crate::android::ask_notify(false);
+        }
         #[cfg(target_os = "android")]
         {
             let url = save::server();
             let a = &self.save.account;
             let told = if on && a.0 == url && !a.1.is_empty() { (net::http_url(&url), a.1.clone(), a.2.clone(), true) } else { Default::default() };
             if told != self.notes_told {
-                if told.3 && !self.notes_told.3 {
-                    crate::android::ask_notify();
-                }
                 crate::android::notes_account(&told.0, &told.1, &told.2, told.3);
                 self.notes_told = told;
             }
             for n in &notes {
                 crate::android::notify(n);
             }
-            if self.time - self.open_t > 0.5 {
-                self.open_t = self.time;
-                let open = crate::android::take_open();
-                if let Some(o) = &open {
-                    log_str(&format!("opened from a notification or link: {o}"));
-                }
-                match open {
-                    Some(o) if o.starts_with("room:") => {
-                        self.social.invite = None;
-                        self.join_invited(&o[5..]);
-                    }
-                    Some(o) if o == "update" => self.sheet = Sheet::Settings,
-                    Some(o) if o.starts_with("chat:") => {
-                        self.sheet = Sheet::Friends;
-                        if self.social.ready {
-                            self.social.open(&o[5..]);
-                        }
-                    }
-                    _ => {}
-                }
-            }
         }
+        // the web: the socket shows them (`web_note_json`), even in a tab in the background
         #[cfg(target_arch = "wasm32")]
-        if on {
-            for n in &notes {
-                web_notify(n);
+        WEB_NOTIFY.with(|w| w.set(on));
+        // news while the game is on screen: shown in the game (the phone's or browser's waits for when it isn't)
+        if let Some(n) = notes.iter().rev().find(|n| n.kind == net::NOTE_NEWS) {
+            self.news = Some((n.name.clone(), n.text.clone(), 8.0));
+        }
+        if let Some(o) = self.take_open() {
+            log_str(&format!("opened from a notification or link: {o}"));
+            match o.as_str() {
+                _ if o.starts_with("room:") => {
+                    self.social.invite = None;
+                    self.join_invited(&o[5..]);
+                }
+                "update" => self.sheet = Sheet::Settings,
+                _ if o.starts_with("chat:") => {
+                    self.sheet = Sheet::Friends;
+                    if self.social.ready {
+                        self.social.open(&o[5..]);
+                    }
+                }
+                _ => {}
             }
         }
+    }
+    /// What a tapped notification asks for, once: "room:CODE", "chat:CODE" or "update". Looked at
+    /// twice a second.
+    fn take_open(&mut self) -> Option<String> {
+        if self.time - self.open_t <= 0.5 {
+            return None;
+        }
+        self.open_t = self.time;
+        #[cfg(target_os = "android")]
+        return crate::android::take_open();
+        #[cfg(target_arch = "wasm32")]
+        return web_take_open();
         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-        let _ = (notes, on);
+        None
+    }
+    /// Whether notifications can be shown: "granted", "ask" (the player can still be asked: on the web
+    /// a tap on a switch in `ui::NOTIFY_RECTS` does), "blocked" or "unsupported".
+    pub(crate) fn notify_state(&self) -> String {
+        #[cfg(target_os = "android")]
+        return crate::android::notify_state();
+        #[cfg(target_arch = "wasm32")]
+        return match web_notify_permission().as_str() {
+            "granted" => "granted",
+            "default" => "ask",
+            "denied" => "blocked",
+            _ => "unsupported",
+        }
+        .into();
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        "unsupported".into()
+    }
+    /// The player turned notifications on: ask for them if they may not be shown yet. In a browser the
+    /// page already asked, during the tap.
+    pub(crate) fn ask_notify(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::android::ask_notify(true);
     }
     /// What goes with a bug report besides what the player wrote.
     pub(crate) fn bug_info(&self) -> String {
@@ -1765,23 +2499,28 @@ impl FlunkiApp {
         }
         // the host's choices in the lobby
         if n.host() && n.phase != net::PHASE_PLAYING {
-            let (arena, diff, stake) = (self.arena.id(), self.save.diff as u8, self.stake);
-            if n.arena != arena || n.diff != diff || n.stake != stake {
-                n.arena = arena.into();
+            let (arena, diff, stake, bet, tourney) = (if self.arena_random { "random" } else { self.arena.id() }, self.save.diff as u8, self.stake, self.bet_kind, self.tourney_pick);
+            if n.arena_asked != arena || n.diff != diff || n.stake != stake || n.bet_kind != bet || n.tourney_asked != tourney {
+                n.arena_asked = arena.into();
                 n.diff = diff;
                 n.stake = stake;
-                n.send(ToServer::Config { arena: arena.into(), diff, stake });
+                n.bet_kind = bet;
+                n.tourney_asked = tourney;
+                n.send(ToServer::Config { arena: arena.into(), diff, stake, bet, tourney });
             }
         }
     }
     /// Take a snapshot. A new match number means the server has started a new match.
     fn net_snap(&mut self, m: FromServer, sound: bool) {
         let FromServer::Snap { a, s } = m else { return };
+        // one still on its way when we left: we're not in that match any more (taking it as a new match
+        // would put us back in, with no more snapshots coming)
+        let Some(n) = self.net.as_ref().filter(|n| n.in_room) else { return };
         let new_match = s.m != self.game.pred.match_id;
         if new_match {
-            let Some(n) = self.net.as_ref() else { return };
             self.match_arena = ArenaKey::from_id(&n.arena);
             self.game.bounds = self.match_arena.bounds();
+            self.game.grav = self.match_arena.gravity();
             self.game.mirror_begin(s.m);
             self.game.banners.clear();
             net::set_sides(&mut self.game, &n.members, Some(n.id));
@@ -1790,6 +2529,10 @@ impl FlunkiApp {
         }
         let was = self.game.state;
         let sxs = self.game.apply_snapshot(&s, a);
+        if new_match {
+            // the server's kick-off: in step with it, or none when we come in on a match already going
+            self.intro_t = if s.ko > 0.0 && self.intro_t >= 0.0 { (game::KICKOFF - s.ko).max(0.0) } else { -1.0 };
+        }
         if sound {
             for x in sxs {
                 self.play(x);
@@ -1808,6 +2551,8 @@ impl FlunkiApp {
                 n.token = token;
                 n.in_room = true;
                 n.reconnect = None;
+                // found one: no longer looking
+                n.queued = None;
                 self.net_err.clear();
                 if resumed {
                     // nothing we pressed before the break counts any more
@@ -1819,7 +2564,11 @@ impl FlunkiApp {
                     self.banner = Some((game::Banner { title: "Back in".into(), sub: "Connection restored".into(), dur: 1.4, straf: false }, 0.0));
                 }
             }
-            FromServer::Roster { members, host, arena, diff, phase, open, stake } => {
+            // left already: what was still on its way about that room isn't ours any more
+            FromServer::Roster { .. } | FromServer::Bets { .. } | FromServer::Tourney { .. } if !n.in_room => {}
+            FromServer::Roster { members, host, arena, diff, phase, open, stake, tourney, mm } => {
+                n.tourney_size = tourney;
+                n.mm = mm;
                 n.members = members;
                 n.stake = stake;
                 n.host_id = host;
@@ -1833,8 +2582,20 @@ impl FlunkiApp {
                 if phase != net::PHASE_LOBBY && self.game.mirror {
                     net::set_sides(&mut self.game, &n.members, Some(n.id));
                 }
+                // the match is over and the room a lobby again: everyone goes back to it
+                if phase == net::PHASE_LOBBY && matches!(self.screen, Screen::Over | Screen::Playing | Screen::Paused) && self.game.mode == Mode::Online {
+                    self.to_lobby();
+                }
             }
             FromServer::Status { l } => n.status = l,
+            FromServer::Bets { kind, stake, agreed, sides } => {
+                // a new bet on the table, or someone said yes: a little sound for it
+                let more = agreed.len() > n.bet.agreed.len() || sides.len() > n.bet.sides.len();
+                n.bet = net::BetState { kind, stake, agreed, sides };
+                if more {
+                    crate::audio::ui(Cue::Chime);
+                }
+            }
             FromServer::Notice { title, sub } => {
                 self.banner = Some((game::Banner { title, sub, dur: 2.2, straf: false }, 0.0));
             }
@@ -1858,9 +2619,35 @@ impl FlunkiApp {
             FromServer::Closed { why } => self.net_out(why),
             FromServer::Pong { .. } => {}
             FromServer::Latest { build } => self.social.latest = build,
+            FromServer::Aim { p, from } => {
+                let now = self.time;
+                self.remote_aim = Some((from, Vec3::from_array(p), now));
+            }
+            FromServer::Queued { n: count, wait } => {
+                let now = self.time;
+                n.queued = (count > 0).then(|| (count, now - wait as f64));
+            }
+            FromServer::Tourney { tourney } => {
+                // a match won (or the whole thing): cheers
+                let before = n.tourney.as_ref().map_or(0, |t| t.results.len());
+                if tourney.results.len() > before || tourney.champion.is_some() {
+                    crate::audio::ui(Cue::Chime);
+                }
+                n.tourney = Some(tourney);
+            }
             FromServer::Emote { i, from } => {
                 if (i as usize) < crate::anim::EMOTES.len() {
                     self.show_emote(Some(from), i as usize);
+                }
+            }
+            FromServer::Chat { text, from } => {
+                let text = flunkiebal_core::proto::clean_chat(&text);
+                let muted = self.qm_muted;
+                let now = self.time;
+                if let Some(n) = self.net.as_mut().filter(|n| !text.is_empty() && !(muted && from != n.id)) {
+                    n.said(from, text.clone(), now);
+                    crate::audio::ui(Cue::Pop);
+                    self.show_chat(from, text);
                 }
             }
             FromServer::Qm { i, from } => {
@@ -2038,11 +2825,18 @@ impl eframe::App for FlunkiApp {
         let t_net = now_ms();
         self.social_poll();
         self.notes_poll();
+        self.update_poll();
         let t_in = now_ms();
 
         // simulate (an online match keeps going while you look at the pause menu)
         // a drill waits until you have walked through the door
         let walking_in = matches!(self.fly, Some((t, _, _, true)) if t < 1.7);
+        self.menu_turn(dt);
+        if self.game.mode == Mode::Demo {
+            // the match behind the menus floats too when the moon is behind them, and keeps to its walls
+            self.game.grav = self.shown_arena().gravity();
+            self.game.bounds = self.shown_arena().bounds();
+        }
         if (self.screen != Screen::Paused || self.game.mode == Mode::Online) && !walking_in {
             self.game.tick(dt, self.ref_mouth, self.ref_tip);
         }
@@ -2067,6 +2861,12 @@ impl eframe::App for FlunkiApp {
                 }
             }
         }
+        if let Some((_, _, t)) = self.news.as_mut() {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.news = None;
+            }
+        }
         self.reset_armed = (self.reset_armed - dt).max(0.0);
         self.stats_tick();
         // the match ended
@@ -2083,8 +2883,28 @@ impl eframe::App for FlunkiApp {
             if matches!(self.screen, Screen::Playing | Screen::Paused) {
                 if let Some(w) = self.game.win {
                     self.stats_end(w);
+                    if self.game.mode == Mode::Cpu && self.game.train.is_none() && self.game.tut.is_none() {
+                        if self.otourney.is_some() {
+                            self.tourney_result(w);
+                        } else if w == 0 {
+                            self.earn(net::EARN_CPU_WIN, self.save.diff as u32);
+                        } else {
+                            self.earn(net::EARN_CPU_LOSS, self.save.diff as u32);
+                        }
+                    }
                 }
-                self.screen = Screen::Over;
+                self.over_wait = Some(0.0);
+            }
+        }
+        if let Some(w) = self.over_wait.as_mut() {
+            *w += dt;
+            // what was earned plays first (a beat, at least, of the winners celebrating), then the results
+            // (not too long: online the room goes back to the lobby after `room::OVER_HOLD`; the rest plays above the panel)
+            if (self.rewards.is_empty() && *w > 1.2) || *w > 4.0 || !matches!(self.screen, Screen::Playing | Screen::Paused) {
+                self.over_wait = None;
+                if matches!(self.screen, Screen::Playing | Screen::Paused) {
+                    self.screen = Screen::Over;
+                }
             }
         }
         if let Some((k, v, note)) = self.game.train_result.take() {
@@ -2111,6 +2931,21 @@ impl eframe::App for FlunkiApp {
             b.life -= dt;
         }
         self.bubbles.retain(|b| b.life > 0.0);
+        // the rewards, one after another
+        if let Some(f) = self.rewards.front_mut() {
+            if f.2 == 0.0 {
+                crate::audio::ui(match f.0 {
+                    Reward::Coins { n, .. } if n < 0 => Cue::Pop,
+                    Reward::Mmr { delta, .. } if delta < 0 => Cue::Pop,
+                    Reward::Mmr { .. } => Cue::LevelUp,
+                    _ => Cue::Chime,
+                });
+            }
+            f.2 += dt;
+            if f.2 > REWARD_DUR {
+                self.rewards.pop_front();
+            }
+        }
         if !self.game.local_aiming() && self.flick.is_some() {
             self.flick = None;
         }
@@ -2161,9 +2996,89 @@ impl eframe::App for FlunkiApp {
         }
 
         // camera
-        let (tp, tl) = self.cam_override.unwrap_or_else(|| self.cam_targets(w, h));
+        let (mut tp, mut tl) = self.cam_override.unwrap_or_else(|| self.cam_targets(w, h));
         let k = 1.0 - (-3.0 * dt).exp();
-        if let Some((t0, fp, fl, inward)) = self.fly {
+        let mut fov = None;
+        // a match: a spectator's camera, or cinematic mode (except while lining up your own throw)
+        let in_match = matches!(self.screen, Screen::Playing | Screen::Paused | Screen::Over) && self.game.mode != Mode::Demo;
+        if !in_match && self.cine.is_some() {
+            self.cine = None;
+        }
+        let spect = in_match && self.spectating();
+        let mut direct = None;
+        if spect {
+            match self.spect.mode {
+                SpecMode::Director => {
+                    if self.cine.is_none() {
+                        self.cine = Some(crate::cine::Cine::new(now_ms() as u32));
+                    }
+                }
+                SpecMode::Free => {
+                    let keys = ctx.input(|i| {
+                        let k = |a: egui::Key, b: egui::Key| if i.key_down(a) || i.key_down(b) { 1.0 } else { 0.0 };
+                        vec3(k(egui::Key::W, egui::Key::ArrowUp) - k(egui::Key::S, egui::Key::ArrowDown), k(egui::Key::D, egui::Key::ArrowRight) - k(egui::Key::A, egui::Key::ArrowLeft), k(egui::Key::E, egui::Key::E) - k(egui::Key::Q, egui::Key::Q))
+                    });
+                    self.spect.fly(dt, keys);
+                    direct = Some(self.spect.free_cam());
+                }
+                SpecMode::Follow => (tp, tl) = self.spect.follow_cam(&self.game),
+                SpecMode::Wide => {
+                    let (p, l, _) = crate::cine::Spect::wide(&self.game, 1.0);
+                    (tp, tl) = (p, l);
+                }
+            }
+        }
+        // your own throw: your camera while you aim, and a moment after, following the ball off your hand
+        let threw = self.game.state == State::Flight && self.time - self.thrown_at < OWN_FOLLOW as f64;
+        let own_throw = self.game.local_aiming() || self.flick.is_some() || threw;
+        if own_throw && !spect {
+            if let Some(c) = self.cine.as_mut() {
+                c.away();
+            }
+        }
+        if direct.is_none() && in_match && (!spect || self.spect.mode == SpecMode::Director) && !(own_throw && !spect) {
+            if let Some(c) = self.cine.as_mut() {
+                c.tick(&self.game, dt);
+                direct = Some(c.cam(&self.game, w / h.max(1.0)));
+                // TV graphics: the last frame of a shot is kept, and the next sweeps in over it
+                if self.save.settings.broadcast {
+                    if c.cutting() {
+                        self.sweep_capture = true;
+                    }
+                    if c.cut_now {
+                        self.sweep = Some(0.0);
+                    }
+                }
+            }
+        }
+        // the kick-off: a crane shot from low by the bottle, up and round to your end, then into the
+        // match's own camera as play starts
+        if in_match && self.intro_t >= 0.0 && self.intro_t < game::KICKOFF && !(spect && self.spect.mode == SpecMode::Free) {
+            let u = (self.intro_t / game::KICKOFF).clamp(0.0, 1.0);
+            let e = u * u * (3.0 - 2.0 * u);
+            let side = self.game.teams[self.persp()].side;
+            let (r, y, a) = (4.0 + (12.0 - 4.0) * e, 0.95 + (5.0 - 0.95) * e.powf(1.4), 2.5 - 2.3 * e);
+            let mut pos = vec3(a.sin() * r, y, side * a.cos() * r);
+            if let Some((bx, bz)) = self.game.bounds {
+                // a room: inside its walls, under its ceiling
+                pos = vec3(pos.x.clamp(-bx + 0.6, bx - 0.6), pos.y.min(2.4), pos.z.clamp(-bz + 0.6, bz - 0.6));
+            }
+            if self.match_arena == ArenaKey::Moon {
+                pos.y += crate::moon::height(glam::vec2(pos.x, pos.z)).max(0.0);
+            }
+            let look = vec3(0.0, 0.25 + 0.3 * e, 0.0);
+            let bl = ((u - 0.6) / 0.4).clamp(0.0, 1.0);
+            let bl = bl * bl * (3.0 - 2.0 * bl);
+            let base = if h > w { 66.0f32 } else { 50.0 };
+            direct = Some((pos.lerp(tp, bl), look.lerp(tl, bl), base + (1.0 - bl) * 6.0));
+        }
+        if let Some((p, l, f)) = direct {
+            self.cam_pos = p;
+            self.cam_look = l;
+            fov = Some(f);
+            self.fly = None;
+            self.cam_snap = false;
+        } else if let Some((t0, fp, fl, inward)) = self.fly {
             // through the barn door: a smooth curve from where the camera was to where it is going
             const DUR: f32 = 2.4;
             let t1 = t0 + dt;
@@ -2203,7 +3118,7 @@ impl eframe::App for FlunkiApp {
             self.cam_look = self.cam_look.lerp(tl, k);
         }
         let portrait = h > w;
-        self.cam = Cam { pos: self.cam_pos, look: self.cam_look, fov: (if portrait { 66.0f32 } else { 50.0 }).to_radians(), aspect: w / h };
+        self.cam = Cam { pos: self.cam_pos, look: self.cam_look, fov: fov.unwrap_or(if portrait { 66.0f32 } else { 50.0 }).to_radians(), aspect: w / h };
         // what you hear is where the camera is, in the place on screen
         let level = match self.screen {
             Screen::Playing => 1.0,
@@ -2216,6 +3131,9 @@ impl eframe::App for FlunkiApp {
 
         // the ball follows your finger while you aim
         let aiming = self.game.local_aiming() && self.screen == Screen::Playing;
+        if !self.game.local_aiming() {
+            self.aim_t = -1.0;
+        }
         if aiming {
             self.ring_r = 1.0 - ((self.game.clock * 0.7) % 1.0) * 0.75;
             let rest = pos2(sr.center().x, sr.bottom() - (140.0f32).min(h * 0.18));
@@ -2224,18 +3142,49 @@ impl eframe::App for FlunkiApp {
             // still glides over from the last view would throw from the wrong spot (or be turned down)
             let at = Cam { pos: tp, look: tl, ..self.cam };
             let world = at.screen_to_world((target.x - full.left()) / w, (target.y - full.top()) / h, 1.5);
-            if self.flick.is_some() || self.aim_ball.distance(world) > 3.0 {
+            // just taken up (the kick-off over, or a new turn): from the thrower's hand, while the camera comes in
+            if self.aim_t < 0.0 {
+                let g = &self.game;
+                self.aim_ball = g.teams[g.turn].players[g.teams[g.turn].idx].hand();
+                self.aim_t = 0.0;
+            }
+            self.aim_t += dt;
+            let rate = if self.aim_t < 0.6 { 6.0 } else { 12.0 };
+            if self.flick.is_some() || (self.aim_t >= 0.6 && self.aim_ball.distance(world) > 3.0) {
                 self.aim_ball = world;
             } else {
-                self.aim_ball = self.aim_ball.lerp(world, 1.0 - (-12.0 * dt).exp());
+                self.aim_ball = self.aim_ball.lerp(world, 1.0 - (-rate * dt).exp());
+            }
+            // online, the others see your arm move with the ball: where your hand would be, in your player's
+            // own frame, from how far your finger is from rest. Pulled down, it winds back and low; pushed up,
+            // up and forward; sideways, the way the throw will go
+            let hand = {
+                let (t, i) = (self.game.turn, self.game.teams[self.game.turn].idx);
+                let at = self.game.teams[t].players[i].pos;
+                let fwd = vec3(-at.x, 0.0, -at.z).normalize_or(Vec3::Z);
+                let right = fwd.cross(Vec3::Y);
+                let shoulder = vec3(at.x, 1.42, at.z) + right * 0.18;
+                let pull = ((target.y - rest.y) / h * 4.0).clamp(-1.0, 1.0);
+                let side = ((target.x - rest.x) / h * 3.0).clamp(-1.0, 1.0);
+                let (back, up) = (pull.max(0.0), (-pull).max(0.0));
+                shoulder + fwd * (0.32 - 0.62 * back + 0.22 * up) + Vec3::Y * (-0.12 - 0.35 * back + 0.4 * up) + right * (0.1 + 0.42 * side)
+            };
+            if self.game.mirror && self.time - self.aim_sent.0 > 1.0 / 15.0 && self.aim_sent.1.distance(hand) > 0.01 {
+                self.aim_sent = (self.time, hand);
+                let p = hand.to_array();
+                if let Some(n) = self.net.as_mut() {
+                    n.send(ToServer::Aim { p });
+                }
             }
             if let Some(f) = self.flick.as_mut() {
-                f.spin_vis += f.armed as f32 * 16.0 * dt;
+                // spin runs down by itself, as a spinning ball in a hand would
+                f.spin *= (-dt / SPIN_FADE).exp();
+                f.spin_vis += f.spin * 18.0 * dt;
             }
         }
 
         // build and paint the 3D scene
-        let mut list = std::mem::take(&mut self.frame_list);
+        let mut list = self.frame_data.take().and_then(|f| Arc::try_unwrap(f).ok()).map_or_else(DrawList::default, |f| f.list);
         list.clear();
         let building = matches!(shown, ArenaKey::Hub | ArenaKey::Gym);
         if let Some(env) = self.envs.get(shown.env_id()) {
@@ -2253,17 +3202,37 @@ impl eframe::App for FlunkiApp {
             }
             scene::build_hub_player(&mut list, &self.model, &self.hub_person, &lk);
         } else {
+            // online, someone else aiming: their arm follows where they have the ball
+            for t in 0..2 {
+                for i in 0..3 {
+                    self.game.teams[t].players[i].vis.hand_to = None;
+                }
+            }
+            if self.game.mirror && self.game.state == State::Aim {
+                let (t, i) = (self.game.turn, self.game.teams[self.game.turn].idx);
+                let owner = self.net.as_ref().and_then(|n| n.owner(t, i)).map(|m| m.id);
+                if let Some((from, p, at)) = self.remote_aim {
+                    if Some(from) == owner && self.time - at < 0.6 && !self.game.my_players[t][i] {
+                        let k = 1.0 - (-14.0 * dt).exp();
+                        self.remote_hand = if self.remote_hand.distance(p) > 1.0 { p } else { self.remote_hand.lerp(p, k) };
+                        self.game.teams[t].players[i].vis.hand_to = Some(self.remote_hand);
+                    }
+                }
+            }
             let opts = SceneOpts {
                 looks: self.looks(),
                 drill: self.game.train.as_ref().map(|t| t.kind),
                 aim_ball: aiming.then_some(self.aim_ball),
                 aim_spin: self.flick.as_ref().map_or(0.0, |f| f.acc + f.spin_vis),
-                curve_armed: self.flick.as_ref().map_or(false, |f| f.armed != 0),
+                curve_spin: self.flick.as_ref().map_or(0.0, |f| f.spin),
                 ring_r: aiming.then_some(self.ring_r),
-                hide_thrower: aiming,
-                trail: self.save.settings.trail,
+                // only once the camera's at their eyes: on its way in you see them stand there
+                hide_thrower: aiming && self.cam_pos.distance(tp) < 0.6,
+                trail: self.save.settings.trail && !self.cine_clean(),
+                clean: self.cine_clean(),
             };
             let out = scene::build(&mut list, &self.model, &self.game, &self.cam, &opts);
+            self.dust.frame(&self.game, shown, dt, self.cam.pos, &mut list);
             self.ref_mouth = out.ref_mouth;
             self.ref_tip = out.ref_tip;
             self.heads = out.heads;
@@ -2307,13 +3276,23 @@ impl eframe::App for FlunkiApp {
                 self.render_scale = SCALE_STEPS[at + 1];
                 self.scale_wait = (0.0, 0.0);
             }
+            // still too slow at the softest picture: a level down, if the game chose it
+            self.quality_slow = if at == 0 && fps < 40.0 { self.quality_slow + dt } else { 0.0 };
+            let st = &mut self.save.settings;
+            if self.quality_slow > 6.0 && !st.quality_picked && st.quality > 0 {
+                st.quality -= 1;
+                log_str(&format!("graphics: down to {}, still slow at the lowest render scale", st.quality().name));
+                self.quality_slow = 0.0;
+                self.scale_up_after = self.time + 15.0;
+                self.save.store();
+            }
         }
         // the park's lawn grows blades; a phone that's struggling gets fewer of them first
         let q = self.save.settings.quality();
         let grass = if shown.env_id() != ArenaKey::Vondel.id() || self.hide_meshes.contains(&15) { 0.0 } else { q.grass.min(if self.render_scale < 0.72 { 0.6 } else { 1.0 }) };
         let t_scene = now_ms();
-        let fd = Arc::new(FrameData { globals: self.globals(lk), list: list.clone(), clear: lk.clear, scale: self.render_scale, grass, leaves_far: q.leaves_far, shadows: q.shadows, bloom: q.bloom });
-        self.frame_list = list;
+        let fd = Arc::new(FrameData { globals: self.globals(lk), list, clear: lk.clear, scale: self.render_scale, grass, leaves_far: q.leaves_far, shadows: q.shadows, bloom: q.bloom, lens: lk.lens, capture: self.menu_capture || self.sweep_capture, wipe: self.seam(w, h) });
+        self.frame_data = Some(fd.clone());
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(full, SceneCallback(fd)));
         let painter = ui.painter().clone();
         crate::ui::draw(self, &ctx, &painter, sr, full);
@@ -2443,6 +3422,22 @@ impl FlunkiApp {
                 "cpu" => self.start(Mode::Cpu),
                 "hot" => self.start(Mode::Hot),
                 "menu" => self.go_home(View::Menu),
+                "cine" => self.cine_toggle(),
+                "reward" => {
+                    let r = match arg {
+                        "lose" => Reward::Coins { n: -50, total: self.save.coins },
+                        "xp" => Reward::Xp { n: 35 },
+                        "mmr" => Reward::Mmr { mmr: 1216, delta: 16 },
+                        _ => Reward::Coins { n: 120, total: self.save.coins + 120 },
+                    };
+                    self.reward(r, if arg == "coins" { "You won the bet".into() } else { String::new() });
+                }
+                "spect" => self.spect_mode(match arg {
+                    "free" => SpecMode::Free,
+                    "follow" => SpecMode::Follow,
+                    "wide" => SpecMode::Wide,
+                    _ => SpecMode::Director,
+                }),
                 "club" => self.go_home(View::Club),
                 "back" => {
                     self.back();
@@ -2560,7 +3555,7 @@ impl FlunkiApp {
                         let y0 = sr.bottom() - 120.0;
                         let pts = (0..6).map(|i| (now - 80.0 + i as f64 * 16.0, pos2(x + i as f32 * 2.0, y0 - i as f32 * 70.0))).collect::<Vec<_>>();
                         let cur = pts.last().unwrap().1;
-                        self.flick = Some(Flick { pts, cur, s: cur, prev_ang: None, acc: 0.0, armed: 0, spin_vis: 0.0 });
+                        self.flick = Some(Flick { pts, cur, s: cur, prev_ang: None, acc: 0.0, spin: 0.0, spin_vis: 0.0 });
                         self.release_flick(sr);
                         log_str(&format!("flicktest → state {:?}", self.game.state));
                     }
@@ -2579,6 +3574,13 @@ impl FlunkiApp {
                     for _ in 0..(secs * 60.0) as usize {
                         self.game.tick(1.0 / 60.0, self.ref_mouth, self.ref_tip);
                         self.animate_all(1.0 / 60.0);
+                    }
+                    // the kick-off's camera and graphics go on with it
+                    if self.intro_t >= 0.0 {
+                        self.intro_t += secs;
+                        if self.intro_t > INTRO_DUR {
+                            self.intro_t = -1.0;
+                        }
                     }
                 }
                 "lab" => {
@@ -2623,6 +3625,11 @@ impl FlunkiApp {
                     let t = self.game.my_team.unwrap_or(0);
                     self.game.judge(t, game::Foul::Can);
                 }
+                "end" => {
+                    if !self.game.mirror {
+                        self.game.force_end(arg.parse().unwrap_or(0));
+                    }
+                }
                 "win" => {
                     let t = self.game.my_team.unwrap_or(0);
                     if !self.game.mirror {
@@ -2638,12 +3645,27 @@ impl FlunkiApp {
                     self.scale_lock = true;
                     self.render_scale = arg.parse().unwrap_or(1.0);
                 }
-                "quality" => self.save.settings.quality = arg.parse::<u8>().unwrap_or(2).min(2),
+                "quality" => {
+                    self.save.settings.quality = arg.parse::<u8>().unwrap_or(2).min(2);
+                    self.save.settings.quality_picked = true;
+                }
                 "hide" => self.hide_meshes = arg.split(',').filter_map(|x| x.parse().ok()).collect(),
                 "fps" => log_str(&format!("fps {:.1}", 1.0 / self.fps_dt.max(1e-4))),
                 // the desktop: save what's on screen as a PPM picture
                 #[cfg(not(target_arch = "wasm32"))]
                 "shot" => SHOT.with(|s| *s.borrow_mut() = Some(arg.to_string())),
+                "ptab" => self.profile_tab = arg.parse::<u8>().unwrap_or(0).min(4),
+                "ball" => {
+                    self.save.profile.ball = arg.parse::<u8>().unwrap_or(0) % scene::BALLS.len() as u8;
+                    self.save.store();
+                }
+                "pic" => match arg {
+                    "" | "none" => self.set_pic(String::new()),
+                    path => match std::fs::read(path).ok().and_then(|b| pic_from_png(&b)) {
+                        Some(png) => self.set_pic(png),
+                        None => log::warn!("pic: can't make a picture of {path} (a PNG?)"),
+                    },
+                },
                 "state" => {
                     let n = self.net.as_ref().map(|n| format!("net(id={} host={} room={} members={:?} phase={} rtt={:.3} link={:?} pause={:?} skipped={} missed={} err={})", n.id, n.host(), n.code, n.members.iter().map(|m| (m.name.clone(), m.team, m.away)).collect::<Vec<_>>(), n.phase, n.rtt, n.link(self.game.pred.snap_age, self.game.mirror), self.game.net_pause, self.game.pred.skipped_snaps, self.game.pred.missed_ev, self.net_err)).unwrap_or_else(|| format!("nonet err={}", self.net_err));
                     log_str(&format!(
@@ -2730,50 +3752,143 @@ fn web_share(text: &str, link: &str) -> bool {
         Err(_) => false,
     }
 }
-/// A browser notification, while the tab isn't being looked at. Notification may not exist at all
-/// (an iPhone outside a home-screen app): everything goes through `Reflect`.
 #[cfg(target_arch = "wasm32")]
-fn web_notify(n: &net::Note) {
-    use js_sys::Reflect;
-    use wasm_bindgen::JsCast;
-    let Some(w) = web_sys::window() else { return };
-    if !w.document().map_or(false, |d| d.hidden()) {
-        return;
-    }
-    let Some(cls) = Reflect::get(&w, &"Notification".into()).ok().and_then(|c| c.dyn_into::<js_sys::Function>().ok()) else { return };
-    if Reflect::get(&cls, &"permission".into()).ok().and_then(|p| p.as_string()).as_deref() != Some("granted") {
-        return;
-    }
-    let (title, body) = note_words(n);
-    let opts = js_sys::Object::new();
-    let _ = Reflect::set(&opts, &"body".into(), &body.into());
-    let _ = Reflect::set(&opts, &"tag".into(), &format!("flunkiebal-{}", n.id).into());
-    let args = js_sys::Array::of2(&title.into(), &opts);
-    if let Ok(o) = Reflect::construct(&cls, &args) {
-        // tapping it brings the game's tab to the front
-        let f = js_sys::Function::new_no_args("window.focus(); this.close();");
-        let _ = Reflect::set(&o, &"onclick".into(), &f);
-    }
+thread_local! {
+    /// notifications are on and the player is logged in: the socket may show them (`web_note_json`)
+    static WEB_NOTIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// Ask the browser for notifications. Called from a tap, which browsers want for this.
+/// A `Note` message as it arrives on the socket: a browser notification, while the tab isn't being
+/// looked at (`flunkiNotify` in the page, through the service worker where there is one).
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn web_notify_permission(ask: bool) -> String {
+pub(crate) fn web_note_json(t: &str) {
     use js_sys::Reflect;
     use wasm_bindgen::JsCast;
+    if !WEB_NOTIFY.with(|w| w.get()) {
+        return;
+    }
+    let Ok(net::FromServer::Note { note: n }) = serde_json::from_str(t) else { return };
+    let Some(w) = web_sys::window() else { return };
+    let Some(f) = Reflect::get(&w, &"flunkiNotify".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) else { return };
+    let (title, body) = note_words(&n);
+    let open = match n.kind {
+        net::NOTE_INVITE => format!("room:{}", n.room),
+        net::NOTE_NEWS => "news".into(),
+        _ => format!("chat:{}", n.from),
+    };
+    let args = js_sys::Array::of4(&title.into(), &body.into(), &format!("flunkiebal-{}", n.id).into(), &open.into());
+    let _ = f.apply(&w, &args);
+}
+/// The browser's notification permission: "granted", "default", "denied", or "unsupported" (no
+/// Notification at all, like an iPhone outside a home-screen app: everything goes through `Reflect`).
+#[cfg(target_arch = "wasm32")]
+fn web_notify_permission() -> String {
+    use js_sys::Reflect;
     let Some(w) = web_sys::window() else { return "unsupported".into() };
-    let Some(cls) = Reflect::get(&w, &"Notification".into()).ok().and_then(|c| c.dyn_into::<js_sys::Function>().ok()) else { return "unsupported".into() };
-    let now = Reflect::get(&cls, &"permission".into()).ok().and_then(|p| p.as_string()).unwrap_or_default();
-    if ask && now == "default" {
-        if let Ok(f) = Reflect::get(&cls, &"requestPermission".into()).and_then(|f| f.dyn_into::<js_sys::Function>().map_err(Into::into)) {
-            let _ = f.call0(&cls);
+    let Ok(cls) = Reflect::get(&w, &"Notification".into()) else { return "unsupported".into() };
+    if cls.is_undefined() || cls.is_null() {
+        return "unsupported".into();
+    }
+    Reflect::get(&cls, &"permission".into()).ok().and_then(|p| p.as_string()).unwrap_or_else(|| "unsupported".into())
+}
+/// What a tapped notification asks for, once (see `flunkiOpen` in the page).
+#[cfg(target_arch = "wasm32")]
+fn web_take_open() -> Option<String> {
+    use js_sys::Reflect;
+    let w = web_sys::window()?;
+    let o = Reflect::get(&w, &"flunkiOpen".into()).ok()?.as_string()?;
+    let _ = Reflect::set(&w, &"flunkiOpen".into(), &wasm_bindgen::JsValue::NULL);
+    Some(o).filter(|o| !o.is_empty())
+}
+/// A profile picture from any PNG (debug `pic:`): its middle square, `PIC_PX` a side, as base64 PNG.
+fn pic_from_png(png: &[u8]) -> Option<String> {
+    let (w, h, px) = crate::model::decode_png(png)?;
+    let s = w.min(h);
+    let (x0, y0) = ((w - s) / 2, (h - s) / 2);
+    let n = net::PIC_PX.min(s);
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            // the average of the source pixels this one covers
+            let (sx0, sx1) = (x0 + x * s / n, x0 + ((x + 1) * s / n).max(x * s / n + 1));
+            let (sy0, sy1) = (y0 + y * s / n, y0 + ((y + 1) * s / n).max(y * s / n + 1));
+            let mut acc = [0u32; 4];
+            for yy in sy0..sy1 {
+                for xx in sx0..sx1 {
+                    let i = ((yy * w + xx) * 4) as usize;
+                    for c in 0..4 {
+                        acc[c] += px[i + c] as u32;
+                    }
+                }
+            }
+            let k = (sx1 - sx0) * (sy1 - sy0);
+            out.extend(acc.iter().map(|a| (a / k) as u8));
         }
     }
-    now
+    let mut buf = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut buf, n, n);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().ok()?.write_image_data(&out).ok()?;
+    }
+    Some(net::b64_encode(&buf))
+}
+/// A profile picture the page made from a picked image (`flunkiPicked`, base64 PNG), once.
+#[cfg(target_arch = "wasm32")]
+fn web_take_pic() -> Option<String> {
+    use js_sys::Reflect;
+    let w = web_sys::window()?;
+    let o = Reflect::get(&w, &"flunkiPicked".into()).ok()?.as_string()?;
+    let _ = Reflect::set(&w, &"flunkiPicked".into(), &wasm_bindgen::JsValue::NULL);
+    Some(o).filter(|o| !o.is_empty())
+}
+/// Calls a function of the page's with no arguments; false when there's no such function.
+#[cfg(target_arch = "wasm32")]
+fn web_call(name: &str) -> bool {
+    use wasm_bindgen::JsCast;
+    let Some(w) = web_sys::window() else { return false };
+    let Some(f) = js_sys::Reflect::get(&w, &name.into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) else { return false };
+    f.call0(&w).is_ok()
+}
+/// The build of the page that's served now, once `flunkiCheckBuild` has found out.
+#[cfg(target_arch = "wasm32")]
+fn web_served_build() -> Option<u32> {
+    let w = web_sys::window()?;
+    js_sys::Reflect::get(&w, &"flunkiServedBuild".into()).ok()?.as_f64().map(|b| b as u32)
+}
+/// Start over on the page that's served now (`flunkiReload`); by itself (`auto`) only once per build in
+/// a tab, so a page that won't update can't reload forever. False when it didn't.
+#[cfg(target_arch = "wasm32")]
+fn web_reload(build: u32, auto: bool) -> bool {
+    use wasm_bindgen::JsCast;
+    let Some(w) = web_sys::window() else { return false };
+    let Some(f) = js_sys::Reflect::get(&w, &"flunkiReload".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) else { return false };
+    let ok = f.call2(&w, &build.into(), &auto.into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+    if ok {
+        log_str(&format!("update: reloading for build {build}"));
+    }
+    ok
+}
+/// A browser on an Android phone, where the page offers the app instead (`flunkiAndroid`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn web_android() -> bool {
+    web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &"flunkiAndroid".into()).ok()).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+/// The page's offer of the Android app (`flunkiApk`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn web_offer_apk() {
+    use wasm_bindgen::JsCast;
+    let Some(w) = web_sys::window() else { return };
+    if let Some(f) = js_sys::Reflect::get(&w, &"flunkiApk".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+        let _ = f.call0(&w);
+    }
 }
 /// A notification in words: (title, text).
 pub(crate) fn note_words(n: &net::Note) -> (String, String) {
     if n.kind == net::NOTE_INVITE {
         (format!("{} invites you", n.name), format!("Come play FlunkieBal: match {}", n.room))
+    } else if n.kind == net::NOTE_NEWS && n.name.is_empty() {
+        ("FlunkieBal".into(), n.text.clone())
     } else {
         (n.name.clone(), n.text.clone())
     }
@@ -2816,4 +3931,80 @@ fn slow_ms() -> f64 {
         return v;
     }
     40.0
+}
+
+/// The graphics level for a device whose player hasn't picked one: Low on phones that are weak
+/// (GLES only, little memory, an older GPU) and in any phone's browser (WebGL, a slower page),
+/// Medium on other phones, High elsewhere, Low again on a software renderer.
+fn auto_quality(info: &egui_wgpu::wgpu::AdapterInfo) -> u8 {
+    use egui_wgpu::wgpu::{Backend, DeviceType};
+    let name = info.name.to_lowercase();
+    if info.device_type == DeviceType::Cpu || ["llvmpipe", "swiftshader", "softpipe", "software"].iter().any(|s| name.contains(s)) {
+        return 0;
+    }
+    if cfg!(target_os = "android") {
+        let weak = info.backend == Backend::Gl || mem_gb().map_or(false, |g| g < 5.0) || weak_gpu(&name);
+        return if weak { 0 } else { 1 };
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (mobile, mem) = web_device();
+        if mobile {
+            return 0;
+        }
+        if mem.map_or(false, |g| g <= 4.0) || info.device_type == DeviceType::IntegratedGpu && weak_gpu(&name) {
+            return 1;
+        }
+    }
+    2
+}
+
+/// Phone GPUs that can't draw the park's shadows, glow and grass at 60 frames a second: Adreno
+/// below the 640 (and the 7x0 budget line's oldest), Mali's Midgard (T) and older Bifrost/Valhall
+/// (G31–G72), PowerVR, and the older Intel integrated ones a browser may report.
+fn weak_gpu(name: &str) -> bool {
+    let num = |after: &str| -> Option<u32> {
+        let i = name.find(after)? + after.len();
+        let d: String = name[i..].trim_start_matches([' ', '-']).chars().take_while(|c| c.is_ascii_digit()).collect();
+        d.parse().ok()
+    };
+    if let Some(n) = num("adreno") {
+        return n < 640 || (700..=710).contains(&n);
+    }
+    if name.contains("mali-t") || name.contains("mali-4") || name.contains("powervr") || name.contains("intel(r) hd") || name.contains("intel hd") {
+        return true;
+    }
+    if let Some(n) = num("mali-g") {
+        return n <= 72;
+    }
+    false
+}
+
+/// The phone's memory, in GB.
+#[cfg(target_os = "android")]
+fn mem_gb() -> Option<f32> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: f32 = m.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb / 1024.0 / 1024.0)
+}
+#[cfg(not(target_os = "android"))]
+fn mem_gb() -> Option<f32> {
+    None
+}
+
+/// Whether the page runs on a phone or tablet, and the memory the browser admits to (Chromium only).
+#[cfg(target_arch = "wasm32")]
+fn web_device() -> (bool, Option<f32>) {
+    use js_sys::Reflect;
+    use wasm_bindgen::JsValue;
+    let Some(w) = web_sys::window() else { return (false, None) };
+    let nav: JsValue = w.navigator().into();
+    let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().filter(|v| !v.is_undefined() && !v.is_null());
+    let ua = get(&nav, "userAgent").and_then(|v| v.as_string()).unwrap_or_default();
+    let touch = get(&nav, "maxTouchPoints").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0;
+    let ua_mobile = get(&nav, "userAgentData").and_then(|d| get(&d, "mobile")).and_then(|v| v.as_bool()).unwrap_or(false);
+    // iPads say they're a Mac: a Mac with a touch screen is an iPad
+    let mobile = ua_mobile || ["Mobi", "Android", "iPhone", "iPad"].iter().any(|s| ua.contains(s)) || (touch && ua.contains("Macintosh"));
+    let mem = get(&nav, "deviceMemory").and_then(|v| v.as_f64()).map(|g| g as f32);
+    (mobile, mem)
 }

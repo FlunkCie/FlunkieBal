@@ -21,6 +21,8 @@ pub enum Got {
     Progress { rev: u64, data: String },
     /// coins and hats bought, kept on the server; `gain` and `why`: what changed, to say so
     Wallet { coins: u32, owned: Vec<u8>, gain: i64, why: String },
+    /// the rating after a rated match, and how much it moved
+    Rating { mmr: i32, delta: i32 },
     /// the kept session is gone
     LoggedOut,
 }
@@ -41,6 +43,8 @@ pub struct Social {
     last_rx: f64,
     ping_t: f64,
     status: u8,
+    /// the room told to friends with the status
+    room: String,
     sent_name: String,
     /// logged in
     pub ready: bool,
@@ -80,6 +84,16 @@ pub struct Social {
     pub buying: bool,
     /// the leaderboard last asked for, asked again once connected
     board_want: Option<u8>,
+    /// profile pictures by friend code (ours too), fetched once per revision (`want_pic`)
+    pub pics: HashMap<String, Pic>,
+}
+
+/// Someone's profile picture: its revision, the PNG, and the texture once drawn (`ui::pic_tex`).
+#[derive(Default)]
+pub struct Pic {
+    pub rev: u32,
+    pub png: Vec<u8>,
+    pub tex: Option<egui::TextureHandle>,
 }
 
 impl Social {
@@ -115,6 +129,15 @@ impl Social {
         self.open_stats = Some(code.to_string());
         self.err.clear();
         self.send(ToServer::FriendStats { with: code.into() });
+    }
+    /// Someone's picture is at revision `rev` (from a `Friend` or a `BoardRow`): fetch it if that's new.
+    pub fn want_pic(&mut self, code: &str, rev: u32) {
+        if rev == 0 {
+            self.pics.remove(code);
+        } else if self.pics.get(code).map_or(true, |p| p.rev != rev) && self.ready {
+            self.pics.insert(code.to_string(), Pic { rev, ..Default::default() });
+            self.send(ToServer::PicGet { code: code.to_string() });
+        }
     }
     /// Ask for a leaderboard (it comes in `boards`).
     pub fn ask_board(&mut self, by: u8) {
@@ -152,7 +175,7 @@ impl Social {
     }
     /// Keep connected, take in news. `only`: log in with a password or a kept session, never get a new
     /// account by just connecting; logged out, stay closed.
-    pub fn poll(&mut self, now: f64, url: &str, known: (&str, &str), name: &str, status: u8, only: bool) -> Vec<Got> {
+    pub fn poll(&mut self, now: f64, url: &str, known: (&str, &str), name: &str, status: (u8, &str), only: bool) -> Vec<Got> {
         let mut got = Vec::new();
         if url != self.url {
             // another server knows other people
@@ -256,11 +279,18 @@ impl Social {
                     if let Some(by) = self.board_want {
                         self.send(ToServer::Board { by });
                     }
+                    // our own picture, and any changed while we were away
+                    self.pics.clear();
+                    self.send(ToServer::PicGet { code: self.code.clone() });
                 }
                 FromServer::Friends { friends, requests, sent } => {
+                    let pics: Vec<(String, u32)> = friends.iter().chain(&requests).chain(&sent).map(|f| (f.code.clone(), f.pic)).collect();
                     self.friends = friends;
                     self.requests = requests;
                     self.sent = sent;
+                    for (code, rev) in pics {
+                        self.want_pic(&code, rev);
+                    }
                 }
                 FromServer::History { with, msgs } => {
                     self.chats.insert(with, msgs);
@@ -297,9 +327,22 @@ impl Social {
                     self.buying = false;
                     got.push(Got::Wallet { coins, owned, gain, why });
                 }
+                FromServer::Rating { mmr, delta } => got.push(Got::Rating { mmr, delta }),
                 FromServer::Board { by, rows, me } => {
+                    for r in rows.iter().chain(me.iter()) {
+                        let (code, rev) = (r.code.clone(), r.pic);
+                        self.want_pic(&code, rev);
+                    }
                     self.boards.insert(by, (rows, me));
                 }
+                FromServer::Pic { code, rev, png } => match crate::net::b64_decode(&png).filter(|_| rev > 0) {
+                    Some(png) => {
+                        self.pics.insert(code, Pic { rev, png, tex: None });
+                    }
+                    None => {
+                        self.pics.remove(&code);
+                    }
+                },
                 FromServer::AuthErr { msg } => {
                     // whatever it was, this connection is no one: close it, and try again only when asked
                     let was_session = !self.busy;
@@ -341,9 +384,10 @@ impl Social {
                 }
                 self.auth_sent = Some(now);
             }
-            if self.status != status {
-                self.status = status;
-                self.send(ToServer::SStatus { status });
+            if (self.status, self.room.as_str()) != status {
+                self.status = status.0;
+                self.room = status.1.to_string();
+                self.send(ToServer::SStatus { status: status.0, room: self.room.clone() });
             }
             if self.sent_name != name {
                 self.sent_name = name.to_string();

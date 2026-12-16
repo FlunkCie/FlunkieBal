@@ -22,10 +22,11 @@ pub enum ArenaKey {
     Cafe,
     Club,
     Krakau,
+    Moon,
     Gym,
     Hub,
 }
-pub const PITCHES: [ArenaKey; 6] = [ArenaKey::Vondel, ArenaKey::Evening, ArenaKey::Roof, ArenaKey::Cafe, ArenaKey::Club, ArenaKey::Krakau];
+pub const PITCHES: [ArenaKey; 7] = [ArenaKey::Vondel, ArenaKey::Evening, ArenaKey::Roof, ArenaKey::Cafe, ArenaKey::Club, ArenaKey::Krakau, ArenaKey::Moon];
 
 impl ArenaKey {
     pub fn id(self) -> &'static str {
@@ -33,6 +34,7 @@ impl ArenaKey {
             ArenaKey::Vondel => "vondel",
             ArenaKey::Evening => "evening",
             ArenaKey::Krakau => "krakau",
+            ArenaKey::Moon => "moon",
             ArenaKey::Roof => "roof",
             ArenaKey::Cafe => "cafe",
             ArenaKey::Club => "club",
@@ -44,6 +46,7 @@ impl ArenaKey {
         match s {
             "evening" => ArenaKey::Evening,
             "krakau" => ArenaKey::Krakau,
+            "moon" => ArenaKey::Moon,
             "roof" => ArenaKey::Roof,
             "cafe" => ArenaKey::Cafe,
             "club" => ArenaKey::Club,
@@ -57,6 +60,7 @@ impl ArenaKey {
             ArenaKey::Vondel => "Vondelpark",
             ArenaKey::Evening => "Vondelpark evening",
             ArenaKey::Krakau => "Krakau Hostel",
+            ArenaKey::Moon => "Mare Tranquillitatis",
             ArenaKey::Roof => "Science Park dak",
             ArenaKey::Cafe => "Café de Krul",
             ArenaKey::Club => "Duplex",
@@ -69,6 +73,7 @@ impl ArenaKey {
             ArenaKey::Vondel => "Trees and a hazy afternoon",
             ArenaKey::Evening => "The park at golden hour",
             ArenaKey::Krakau => "The parking lot, at dusk",
+            ArenaKey::Moon => "On the moon, by the base",
             ArenaKey::Roof => "A campus rooftop at sunset",
             ArenaKey::Cafe => "A packed brown café",
             ArenaKey::Club => "Prague, on the roof",
@@ -86,6 +91,9 @@ impl ArenaKey {
     }
     pub fn bounds(self) -> Option<(f32, f32)> {
         flunkiebal_core::proto::arena_bounds(self.id())
+    }
+    pub fn gravity(self) -> f32 {
+        flunkiebal_core::proto::arena_gravity(self.id())
     }
 }
 
@@ -109,9 +117,15 @@ pub struct Look {
     pub rooms: [Option<(Vec3, Vec3)>; 2],
     /// Shadows are cast by lamp 0 (a bare bulb) instead of the sun.
     pub spot: bool,
+    /// How much the camera's lens shows: 0 none; up to 1 stronger bloom, ghosts of bright lights
+    /// (lens flare) and colour fringes at the edges (`blit.wgsl`).
+    pub lens: f32,
 }
 /// The park's own lamp posts (see `scene::build_env`).
 const EVENING_LAMPS: [Vec3; 3] = [vec3(-10.69, 3.45, -11.0), vec3(-7.57, 3.45, 7.0), vec3(-5.29, 3.45, 31.0)];
+/// The floodlights on the moon (on masts each side of the pitch), and where the habitat stands.
+const MOON_MASTS: [Vec3; 2] = [vec3(-9.5, 7.0, -3.0), vec3(9.5, 7.0, 3.0)];
+const MOON_HAB: Vec3 = vec3(19.0, 0.0, 9.0);
 /// Half width, half length and height of the two tight rooms.
 const CAFE: (f32, f32, f32) = (6.9, 8.9, 3.0);
 const CLUB: (f32, f32, f32) = (8.4, 13.0, 6.6);
@@ -121,10 +135,12 @@ const NO_LAMP: (Vec3, f32, [f32; 3]) = (Vec3::ZERO, 0.0, [0.0; 3]);
 const GRADE: [f32; 4] = [1.08, 1.1, 0.0, 0.0];
 
 pub fn look(k: ArenaKey) -> Look {
-    let base = Look { sun_dir: vec3(0.0, 1.0, 0.0), sun_col: [0.0; 3], sky_top: [0.0; 3], sky_hor: [0.0; 3], ground: [0.0; 3], fog: [0.0; 4], exposure: 1.0, clear: [0.0; 3], grade: GRADE, ambient: 1.0, lamps: [NO_LAMP; 6], rooms: [None; 2], spot: false };
+    let base = Look { sun_dir: vec3(0.0, 1.0, 0.0), sun_col: [0.0; 3], sky_top: [0.0; 3], sky_hor: [0.0; 3], ground: [0.0; 3], fog: [0.0; 4], exposure: 1.0, clear: [0.0; 3], grade: GRADE, ambient: 1.0, lamps: [NO_LAMP; 6], rooms: [None; 2], spot: false, lens: 0.0 };
     let room = |hx: f32, hz: f32, h: f32, o: Vec3| Some((o + vec3(-hx, 0.0, -hz), o + vec3(hx, h, hz)));
     match k {
-        ArenaKey::Vondel => Look { sun_dir: vec3(-0.62, 0.42, 0.66), sun_col: [3.0, 2.55, 2.0], sky_top: [0.28, 0.45, 0.8], sky_hor: [0.76, 0.8, 0.82], ground: [0.16, 0.2, 0.08], fog: [0.74, 0.79, 0.82, 0.018], exposure: 0.8, clear: [0.74, 0.79, 0.82], ambient: 0.8, ..base },
+        // a clear summer's day: a warm, bright sun, a deep blue sky with cumulus, just a little haze far off,
+        // and a touch of lens (bloom round the sun and the highlights)
+        ArenaKey::Vondel => Look { sun_dir: vec3(-0.62, 0.42, 0.66), sun_col: [3.4, 3.0, 2.45], sky_top: [0.16, 0.36, 0.84], sky_hor: [0.6, 0.74, 0.9], ground: [0.16, 0.21, 0.08], fog: [0.62, 0.74, 0.9, 0.006], exposure: 0.82, clear: [0.62, 0.74, 0.9], ambient: 0.75, grade: [1.08, 1.16, 0.012, 0.0], lens: 0.2, ..base },
         ArenaKey::Evening => Look {
             // the sun low over the far end, long shadows, a warm haze, and the park's lamps coming on
             sun_dir: vec3(0.72, 0.17, -0.68),
@@ -196,6 +212,23 @@ pub fn look(k: ArenaKey) -> Look {
             rooms: [room(CLUB.0, CLUB.1, CLUB.2, Vec3::ZERO), None],
             ..base
         },
+        ArenaKey::Moon => Look {
+            // no air: a hard white sun low over the far side, no haze at all, black shadows only a little
+            // filled in by the Earth's light (blue) and the floodlights on their masts
+            sun_dir: crate::moon::SUN,
+            sun_col: [3.5, 3.38, 3.25],
+            sky_top: [0.06, 0.075, 0.11],
+            sky_hor: [0.02, 0.02, 0.025],
+            ground: [0.16, 0.155, 0.15],
+            fog: [0.0, 0.0, 0.0, 0.0],
+            exposure: 0.85,
+            clear: [0.0, 0.0, 0.0],
+            ambient: 0.7,
+            grade: [1.0, 0.9, -0.01, 0.0],
+            lens: 1.0,
+            lamps: [(MOON_MASTS[0], 16.0, [14.0, 14.5, 16.0]), (MOON_MASTS[1], 16.0, [14.0, 14.5, 16.0]), (MOON_HAB + vec3(-3.4, 1.2, 0.0), 7.0, [6.0, 4.6, 2.6]), NO_LAMP, NO_LAMP, NO_LAMP],
+            ..base
+        },
         ArenaKey::Gym => {
             let lamp = |x: f32, z: f32| (vec3(x, 4.45, z), 16.0, [10.0, 9.2, 7.8]);
             Look {
@@ -258,6 +291,7 @@ pub fn blend(a: Look, b: Look, k: f32) -> Look {
         lamps,
         rooms: [a.rooms[0].or(b.rooms[0]), a.rooms[1].or(b.rooms[1])],
         spot: if k < 0.5 { a.spot } else { b.spot },
+        lens: m(a.lens, b.lens),
     }
 }
 
@@ -422,6 +456,129 @@ fn build_roof() -> Env {
         let (w, dd, h) = (6.0 + r.f() * 14.0, 6.0 + r.f() * 10.0, 6.0 + r.f() * 38.0);
         let tone = 0.12 + r.f() * 0.12;
         e.list.push(Mesh::Cube, t(a.sin() * d, h * 0.5 - 25.0, a.cos() * d) * ry(a) * s(w, h, dd), [tone, tone * 0.95, tone * 1.05, 1.0], [WINDOWS, 0.0, 0.0, 0.0]);
+    }
+    e
+}
+
+// ---------- the moon: Mare Tranquillitatis ----------
+/// Regolith on something: the ground (`ground`: craters, prints, tracks), or a rock or hill.
+fn dust(dl: &mut DrawList, mesh: Mesh, m: Mat4, rgb: [f32; 3], ground: bool, cast: bool) {
+    dl.push(mesh, m, [rgb[0], rgb[1], rgb[2], 1.0], [kind::REGOLITH, 0.0, if cast { 1.0 } else { 0.0 }, if ground { 1.0 } else { 0.0 }]);
+}
+fn build_moon() -> Env {
+    let mut e = Env::new();
+    let mut r = Rng::new(1969);
+    // space (params.y = 1): stars, the Milky Way, the Earth
+    e.list.push(Mesh::Sphere, su(1200.0), [1.0; 4], [kind::SKY, 1.0, 0.0, 0.0]);
+    let grey = hex(0x6c6965);
+    // the ground: one height field (`moon`), flat where the match is, craters and mountains beyond. It casts
+    // no shadow: the shadow map only covers the pitch, and hills outside its depth range would land in it flat
+    dust(&mut e.list, Mesh::Terrain, Mat4::IDENTITY, grey, true, false);
+    // rocks: a few big ones, most small, none on the pitch, each sunk a little into the dust
+    let mut n = 0;
+    while n < 140 {
+        let (x, z) = ((r.f() - 0.5) * 110.0, (r.f() - 0.5) * 110.0);
+        if x.abs() < 8.5 && z.abs() < 13.0 {
+            continue;
+        }
+        n += 1;
+        let big = r.f() < 0.12;
+        let sz = if big { 0.8 + r.f() * 1.8 } else { 0.08 + r.f() * r.f() * 0.5 };
+        let y = crate::moon::height(glam::vec2(x, z));
+        let tone = 0.75 + r.f() * 0.3;
+        let m = t(x, y + sz * 0.22, z) * ry(r.f() * 6.0) * rz((r.f() - 0.5) * 0.5) * rx((r.f() - 0.5) * 0.4) * s(sz * (0.8 + r.f() * 0.6), sz * (0.5 + r.f() * 0.35), sz * (0.8 + r.f() * 0.4));
+        dust(&mut e.list, Mesh::Rock, m, [grey[0] * tone, grey[1] * tone, grey[2] * tone], false, true);
+    }
+    // the floodlight masts
+    let steel = hex(0xb8bcc0);
+    for (k, p) in MOON_MASTS.iter().enumerate() {
+        e.list.solid(Mesh::Cyl, t(p.x, p.y * 0.5, p.z) * s(0.07, p.y, 0.07), steel);
+        for (dx, dz) in [(0.6f32, 0.0f32), (-0.6, 0.0), (0.0, 0.6), (0.0, -0.6)] {
+            e.list.solid(Mesh::Cyl, t(p.x + dx * 0.5, 0.6, p.z + dz * 0.5) * rz(-dx * 0.9) * rx(dz * 0.9) * s(0.03, 1.4, 0.03), steel);
+        }
+        let face = if k == 0 { 1.0 } else { -1.0 };
+        e.list.solid(Mesh::Cube, t(p.x, p.y + 0.1, p.z) * s(0.9, 0.5, 0.5), hex(0x2a2c30));
+        glowbox(&mut e.list, t(p.x + face * 0.27, p.y + 0.1, p.z) * s(0.4, 0.4, 0.42), [0.95, 0.97, 1.0], 6.0);
+        e.lights.push((*p + vec3(face * 0.5, 0.1, 0.0), [0.9, 0.95, 1.0], 1.4));
+    }
+    // the lander: a gold-foil descent stage on four legs, the ascent stage on top
+    {
+        let m = t(-17.0, 0.0, -12.0) * ry(0.6);
+        let gold = hex(0xc9a14a);
+        e.list.push(Mesh::Cube, m * t(0.0, 1.35, 0.0) * ry(PI / 8.0) * s(3.0, 1.5, 3.0), [gold[0], gold[1], gold[2], 1.0], [kind::LIT, 0.08, 1.0, 0.0]);
+        e.list.push(Mesh::Cube, m * t(0.0, 1.35, 0.0) * ry(PI / 8.0 + PI / 4.0) * s(3.0, 1.48, 3.0), [gold[0] * 0.8, gold[1] * 0.75, gold[2] * 0.6, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
+        for k in 0..4 {
+            let a = k as f32 * PI * 0.5 + PI / 4.0;
+            let (dx, dz) = (a.sin(), a.cos());
+            e.list.solid(Mesh::Cyl, m * t(dx * 2.15, 1.0, dz * 2.15) * ry(a) * rx(0.42) * s(0.07, 2.2, 0.07), hex(0xd9d6cc));
+            e.list.solid(Mesh::Cyl, m * t(dx * 2.6, 0.04, dz * 2.6) * s(0.42, 0.08, 0.42), hex(0xb0ada4));
+        }
+        e.list.solid(Mesh::Cube, m * t(0.0, 2.65, 0.0) * s(2.3, 1.1, 2.0), hex(0x8e8f90));
+        e.list.solid(Mesh::Cyl, m * t(0.0, 3.35, 0.4) * s(0.7, 0.5, 0.7), hex(0xa4a5a6));
+        e.list.push(Mesh::Cube, m * t(0.6, 2.9, 1.01) * s(0.35, 0.3, 0.02), [0.04, 0.05, 0.07, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+        e.list.push(Mesh::Cube, m * t(-0.6, 2.9, 1.01) * s(0.35, 0.3, 0.02), [0.04, 0.05, 0.07, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+        e.list.solid(Mesh::Cyl, m * t(-1.0, 3.6, -0.6) * s(0.02, 0.8, 0.02), steel);
+        e.list.push(Mesh::Disc, m * t(-1.0, 4.05, -0.6) * rx(-0.9) * su(0.4), [0.85, 0.85, 0.82, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
+        // the ladder down one leg
+        for i in 0..6 {
+            e.list.solid(Mesh::Cube, m * t(0.0, 0.25 + i as f32 * 0.22, 2.05) * s(0.5, 0.03, 0.04), hex(0xd9d6cc));
+        }
+    }
+    // the base: a habitat dome with lit windows, an airlock, a fuel tank and a radio mast with a blinking light
+    {
+        let h = MOON_HAB;
+        e.list.solid(Mesh::Hemi, t(h.x, 0.0, h.z) * s(4.5, 3.4, 4.5), hex(0xe4e2dc));
+        e.list.solid(Mesh::Cyl, t(h.x, 0.15, h.z) * s(4.6, 0.3, 4.6), hex(0x9a9894));
+        for k in 0..7 {
+            let a = -PI * 0.5 - 0.9 + k as f32 * 0.3;
+            let (dx, dz) = (a.sin(), a.cos());
+            glowbox(&mut e.list, t(h.x + dx * 4.15, 1.35, h.z + dz * 4.15) * ry(a) * rx(-0.35) * s(0.55, 0.3, 0.08), [1.0, 0.82, 0.55], 2.2);
+        }
+        e.list.solid(Mesh::Cyl, t(h.x - 5.0, 1.0, h.z) * rz(PI * 0.5) * s(0.95, 2.0, 0.95), hex(0xd2d0ca));
+        e.list.solid(Mesh::Cube, t(h.x - 6.05, 0.9, h.z) * s(0.1, 1.5, 0.9), hex(0x5a5c60));
+        glowbox(&mut e.list, t(h.x - 6.11, 1.95, h.z) * s(0.02, 0.12, 0.5), [1.0, 0.8, 0.4], 2.5);
+        e.list.solid(Mesh::Sphere, t(h.x + 2.0, 1.3, h.z + 6.0) * su(1.3), hex(0xd8d6d0));
+        for (dx, dz) in [(-0.9f32, -0.9f32), (0.9, -0.9), (-0.9, 0.9), (0.9, 0.9)] {
+            e.list.solid(Mesh::Cyl, t(h.x + 2.0 + dx, 0.3, h.z + 6.0 + dz) * s(0.05, 0.6, 0.05), steel);
+        }
+        e.list.solid(Mesh::Cyl, t(h.x + 4.0, 4.0, h.z - 3.0) * s(0.05, 8.0, 0.05), steel);
+        e.list.push(Mesh::Disc, t(h.x + 4.0, 6.5, h.z - 3.0) * ry(-2.4) * rx(-1.0) * su(0.9), [0.9, 0.9, 0.88, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
+        // solar panels in rows, tilted to the sun
+        for row in 0..2 {
+            for k in 0..4 {
+                let (x, z) = (h.x + 8.0 + row as f32 * 3.4, h.z - 6.0 + k as f32 * 2.6);
+                let y = crate::moon::height(glam::vec2(x, z));
+                e.list.solid(Mesh::Cyl, t(x, y + 0.5, z) * s(0.05, 1.0, 0.05), steel);
+                e.list.push(Mesh::Cube, t(x, y + 1.05, z) * ry(-0.95) * rz(0.55) * s(2.6, 0.04, 2.1), [0.04, 0.07, 0.18, 1.0], [kind::LIT, 0.04, 1.0, 0.0]);
+            }
+        }
+    }
+    // the rover, parked by its tracks
+    {
+        let m = t(12.6, 0.0, -16.0) * ry(0.25);
+        e.list.solid(Mesh::Cube, m * t(0.0, 0.7, 0.0) * s(1.7, 0.12, 3.0), hex(0xb8b6b0));
+        for (sx, sz) in [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            e.list.solid(Mesh::Cyl, m * t(sx * 1.0, 0.4, sz * 1.15) * rz(PI * 0.5) * s(0.4, 0.22, 0.4), hex(0x3a3a3a));
+            e.list.solid(Mesh::Cube, m * t(sx * 1.0, 0.82, sz * 1.15) * s(0.3, 0.05, 0.95), hex(0xc9a14a));
+        }
+        for sx in [-0.4f32, 0.4] {
+            e.list.solid(Mesh::Cube, m * t(sx, 0.95, 0.2) * s(0.55, 0.08, 0.5), hex(0x4a4c50));
+            e.list.solid(Mesh::Cube, m * t(sx, 1.2, -0.05) * s(0.55, 0.5, 0.06), hex(0x4a4c50));
+        }
+        e.list.solid(Mesh::Cyl, m * t(0.0, 1.3, -1.2) * s(0.03, 1.2, 0.03), steel);
+        e.list.push(Mesh::Hemi, m * t(0.0, 1.95, -1.2) * rx(-2.2) * s(0.5, 0.2, 0.5), [0.9, 0.9, 0.88, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
+    }
+    // the FlunkCie's flag, held out by its rod as there's no wind to do it
+    {
+        let (x, z) = (-6.2f32, -11.5f32);
+        e.list.solid(Mesh::Cyl, t(x, 1.4, z) * s(0.025, 2.8, 0.025), steel);
+        e.list.solid(Mesh::Cyl, t(x + 0.6, 2.78, z) * rz(PI * 0.5) * s(0.018, 1.2, 0.018), steel);
+        e.list.push(Mesh::Cube, t(x + 0.6, 2.38, z) * rx(0.06) * s(1.2, 0.8, 0.012), [0.85, 0.62, 0.12, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
+        e.list.push(Mesh::Cube, t(x + 0.6, 2.38, z + 0.01) * s(1.2, 0.2, 0.012), [0.05, 0.2, 0.09, 1.0], [kind::LIT, 0.0, 1.0, 0.0]);
+    }
+    // supplies for the match: crates of beer brought up all this way
+    for (x, z, k) in [(-8.0f32, 12.0f32, 3usize), (8.3, -12.4, 2), (-8.6, -9.5, 2), (7.8, 10.6, 1)] {
+        stack(&mut e.list, &mut r, x, z, k, 0.4 * x);
     }
     e
 }
@@ -641,8 +798,10 @@ fn build_cafe() -> Env {
             let mut q = row;
             while z < 3.45 {
                 let c = [hex(0x5a7a3a), hex(0xb07a2a), hex(0x7a2a1a), hex(0xd8c890), hex(0x2a3a5a), hex(0x8a5a2a)][q % 6];
-                d.push(Mesh::Cyl, t(hx - 0.27, y + 0.13, z) * s(0.035, 0.24, 0.035), [c[0], c[1], c[2], 1.0], [kind::LIT, 0.25, 1.0, 0.0]);
-                d.solid(Mesh::Cyl, t(hx - 0.27, y + 0.28, z) * s(0.014, 0.07, 0.014), c);
+                // coloured glass, most of a bottle left, the bar's lamps shining through it
+                let k = 1.1 + (q % 3) as f32 * 0.04;
+                crate::scene::glass(d, Mesh::Beer, t(hx - 0.27, y + 0.015, z) * ry(q as f32) * s(k, k, k), [c[0], c[1], c[2], 0.5], if q % 6 == 1 || q % 6 == 5 { 1 } else { 2 }, 0.35 + 0.1 * (q % 5) as f32, crate::scene::BOTTLE_H * k, 0.0325 * k);
+                d.solid(Mesh::Cyl, t(hx - 0.27, y + 0.015 + 0.25 * k, z) * s(0.017, 0.012, 0.017), [0.2, 0.15, 0.1]);
                 z += 0.2;
                 q += 1;
             }
@@ -1006,6 +1165,7 @@ fn build_gym() -> Env {
         e.list.push(Mesh::Disc, t(x, 4.43, z) * rx(PI) * su(0.36), [1.0, 0.93, 0.8, 1.0], [kind::UNLIT, 0.0, 0.0, 0.0]);
         e.lights.push((vec3(x, 4.38, z), [1.0, 0.9, 0.72], 1.0));
     }
+    gym_decor(&mut e, hx, hz);
     e
 }
 
@@ -1245,6 +1405,7 @@ fn build_hub() -> Env {
             e.lights.push((vec3(x, y, z), c, 0.18));
         }
     }
+    hub_decor(&mut e, w, l, h);
     e
 }
 fn dl_fridge(dl: &mut DrawList, _w: f32) {
@@ -1328,6 +1489,7 @@ pub fn build(k: ArenaKey) -> Env {
     match k {
         ArenaKey::Vondel | ArenaKey::Evening => Env { list: crate::scene::build_env(), walls: Vec::new(), lights: Vec::new() },
         ArenaKey::Krakau => build_krakau(),
+        ArenaKey::Moon => build_moon(),
         ArenaKey::Roof => build_roof(),
         ArenaKey::Cafe => build_cafe(),
         ArenaKey::Club => build_club(),
@@ -1340,6 +1502,16 @@ pub fn build(k: ArenaKey) -> Env {
 const SINGERS: [(f32, f32, u32); 8] = [(-5.1, 8.2, 0xd8701a), (-5.75, 7.75, 0x7a3a2a), (5.2, 7.2, 0xd8701a), (4.2, 8.45, 0x2a4a6a), (-5.2, -8.2, 0xd8701a), (-5.75, -7.75, 0x4a5a3a), (5.2, -7.2, 0xd8701a), (1.0, -8.45, 0x6a2a4a)];
 
 pub fn dynamic(dl: &mut DrawList, k: ArenaKey, t_: f32, cam: Vec3) {
+    if k == ArenaKey::Moon {
+        // the radio mast's light, and a satellite crawling across the stars
+        let h = MOON_HAB;
+        if (t_ * 0.8).fract() < 0.12 {
+            dl.add.push((Mesh::Quad, inst(billboard(cam, vec3(h.x + 4.0, 8.1, h.z - 3.0), 0.7), [1.0, 0.2, 0.1, 0.9], [kind::SOFT, 0.0, 0.0, 0.0])));
+        }
+        let a = t_ * 0.012;
+        let sat = vec3(a.cos() * 150.0, 120.0 + a.sin() * 30.0, a.sin() * 150.0 - 40.0);
+        dl.add.push((Mesh::Quad, inst(billboard(cam, sat, 0.8), [0.9, 0.9, 1.0, 0.7], [kind::SOFT, 0.0, 0.0, 0.0])));
+    }
     if k == ArenaKey::Evening {
         for p in EVENING_LAMPS {
             dl.add.push((Mesh::Quad, inst(billboard(cam, p, 1.1), [1.0, 0.68, 0.34, 0.75], [kind::SOFT, 0.0, 0.0, 0.0])));
@@ -1452,5 +1624,184 @@ pub fn dynamic(dl: &mut DrawList, k: ArenaKey, t_: f32, cam: Vec3) {
             let hype = (0.3 + 0.7 * (beat * 0.125 + seed * 7.0).sin()).clamp(0.0, 1.0);
             punter(dl, x + sway * 0.06, z, (-x).atan2(-z) + sway * 0.2, hop, hype, hex(c), seed);
         }
+    }
+}
+
+// ---------- fittings for the clubhouse and the training hall ----------
+/// A traffic cone.
+fn cone(dl: &mut DrawList, m: Mat4) {
+    dl.solid(Mesh::Cube, m * t(0.0, 0.015, 0.0) * s(0.26, 0.03, 0.26), hex(0xff6a1a));
+    dl.solid(Mesh::Cone, m * t(0.0, 0.24, 0.0) * s(0.1, 0.42, 0.1), hex(0xff6a1a));
+    dl.solid(Mesh::Cyl, m * t(0.0, 0.23, 0.0) * s(0.066, 0.07, 0.066), hex(0xf2f2f2));
+}
+/// Neon letters on a dark backing board, glowing (bloom picks them up). `frame`: the text's plane, x along
+/// the words, z out of the wall.
+fn neon(dl: &mut DrawList, frame: Mat4, h: f32, text: &str, col: [f32; 3]) {
+    let w = crate::chalk::width(text) * h / 6.0;
+    dl.solid(Mesh::Cube, frame * t(w / 2.0, h / 2.0, -0.03) * s(w + h * 0.8, h * 1.7, 0.03), hex(0x15131a));
+    crate::chalk::write(dl, frame, (0.0, 0.0), h, text, [col[0] * 2.2, col[1] * 2.2, col[2] * 2.2]);
+}
+/// A thin rod from `a` to `b`.
+fn rod(dl: &mut DrawList, m: Mat4, a: Vec3, b: Vec3, r: f32, col: [f32; 3]) {
+    let d = b - a;
+    dl.solid(Mesh::Cyl, m * Mat4::from_translation((a + b) * 0.5) * Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::Y, d.normalize())) * s(r, d.length(), r), col);
+}
+
+/// The training hall's fittings: what makes it a club's own gym and not an empty barn.
+fn gym_decor(e: &mut Env, hx: f32, hz: f32) {
+    let wood = hex(0x9a6a3a);
+    {
+        // the far wall: a basketball hoop with its net, and the scoreboard
+        let dl = e.wall(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -hz));
+        dl.solid(Mesh::Cube, t(0.0, 3.35, -hz + 0.1) * s(1.8, 1.05, 0.05), hex(0xf2f2ee));
+        for (x, y, w, h) in [(0.0f32, 3.55f32, 0.62f32, 0.04f32), (0.0, 3.13, 0.62, 0.04), (-0.29, 3.34, 0.04, 0.42), (0.29, 3.34, 0.04, 0.42)] {
+            dl.solid(Mesh::Cube, t(x, y, -hz + 0.13) * s(w, h, 0.01), hex(0xc0301e));
+        }
+        dl.solid(Mesh::Cube, t(0.0, 3.05, -hz + 0.25) * s(0.06, 0.04, 0.3), hex(0xd4561a));
+        dl.solid(Mesh::RingThick, t(0.0, 3.05, -hz + 0.6) * su(0.24), hex(0xe0601a));
+        for k in 0..10 {
+            let a = k as f32 / 10.0 * PI * 2.0;
+            let top = vec3(a.cos() * 0.23, 3.05, -hz + 0.6 + a.sin() * 0.23);
+            let bot = vec3(a.cos() * 0.14, 2.62, -hz + 0.6 + a.sin() * 0.14);
+            rod(dl, Mat4::IDENTITY, top, bot, 0.006, [0.95, 0.95, 0.95]);
+        }
+        // the scoreboard: HOME 3 – 2 AWAY, in amber bulbs
+        let sb = t(-5.6, 3.3, -hz + 0.1);
+        dl.solid(Mesh::Cube, sb * s(2.6, 1.3, 0.12), hex(0x101014));
+        let amber = [2.4, 1.2, 0.2];
+        let red = [2.6, 0.3, 0.2];
+        crate::chalk::write(dl, sb * t(-1.15, 0.28, 0.07), (0.0, 0.0), 0.2, "HOME", amber);
+        crate::chalk::write(dl, sb * t(0.38, 0.28, 0.07), (0.0, 0.0), 0.2, "AWAY", amber);
+        crate::chalk::write(dl, sb * t(-0.95, -0.45, 0.07), (0.0, 0.0), 0.55, "3", red);
+        crate::chalk::write(dl, sb * t(-0.13, -0.25, 0.07), (0.0, 0.0), 0.2, "-", amber);
+        crate::chalk::write(dl, sb * t(0.62, -0.45, 0.07), (0.0, 0.0), 0.55, "2", red);
+        // a bench along the wall with the practice bottles lined up
+        dl.solid(Mesh::Cube, t(4.6, 0.45, -hz + 0.45) * s(3.2, 0.06, 0.45), wood);
+        for x in [3.2f32, 6.0] {
+            dl.solid(Mesh::Cube, t(x, 0.22, -hz + 0.45) * s(0.06, 0.44, 0.4), hex(0x555555));
+        }
+        for k in 0..7 {
+            bottle(dl, t(3.3 + k as f32 * 0.42, 0.48, -hz + 0.45), hex([0x2f7a3a, 0xc8ccd0, 0xb8261e, 0x1f3f7a][k % 4]));
+        }
+    }
+    {
+        // the right wall: DRINK FASTER in pink neon
+        let dl = e.wall(vec3(-1.0, 0.0, 0.0), vec3(hx, 0.0, 0.0));
+        neon(dl, t(hx - 0.06, 2.9, -3.6) * ry(-PI * 0.5), 0.42, "DRINK FASTER!", [1.0, 0.18, 0.55]);
+        e.lights.push((vec3(hx - 0.4, 3.1, 0.0), [1.0, 0.3, 0.6], 0.9));
+    }
+    {
+        // the left wall: championship banners over the wall bars, a clock
+        let dl = e.wall(vec3(1.0, 0.0, 0.0), vec3(-hx, 0.0, 0.0));
+        for (k, year) in ["2023", "2024", "2025", "2026"].iter().enumerate() {
+            let z = 7.5 - k as f32 * 2.2;
+            let (bg, fg) = if k % 2 == 0 { (hex(0x1d4a2c), [0.95, 0.72, 0.2]) } else { (hex(0x7a1c1c), [0.95, 0.88, 0.7]) };
+            dl.solid(Mesh::Cube, t(-hx + 0.08, 3.85, z) * s(0.02, 1.5, 1.0), bg);
+            dl.solid(Mesh::Cyl, t(-hx + 0.12, 4.62, z) * rx(PI * 0.5) * s(0.02, 1.15, 0.02), hex(0x8a6a2a));
+            let f = t(-hx + 0.1, 0.0, z) * ry(PI * 0.5);
+            crate::chalk::write(dl, f * t(-0.45, 3.95, 0.0), (0.0, 0.0), 0.15, "KAMPIOEN", fg);
+            crate::chalk::write(dl, f * t(-0.28, 3.5, 0.0), (0.0, 0.0), 0.22, year, fg);
+        }
+        // the clock: twenty to five, nearly time for a beer
+        let c = t(-hx + 0.08, 3.0, -4.5);
+        dl.solid(Mesh::Cyl, c * rz(PI * 0.5) * s(0.3, 0.05, 0.3), hex(0x222222));
+        dl.push(Mesh::Disc, c * t(0.03, 0.0, 0.0) * rz(-PI * 0.5) * su(0.26), [0.95, 0.94, 0.9, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+        dl.solid(Mesh::Cube, c * t(0.045, 0.06, 0.04) * rx(-0.6) * s(0.01, 0.15, 0.02), hex(0x111111));
+        dl.solid(Mesh::Cube, c * t(0.05, 0.02, -0.08) * rx(1.95) * s(0.01, 0.2, 0.015), hex(0x111111));
+    }
+    let dl = &mut e.list;
+    // the climbing rope, knotted
+    dl.solid(Mesh::Cyl, t(-6.5, 2.5, -9.5) * s(0.03, 5.0, 0.03), hex(0xc8a46a));
+    for y in [0.4f32, 1.1, 1.8, 2.5] {
+        dl.solid(Mesh::Sphere, t(-6.5, y, -9.5) * s(0.06, 0.08, 0.06), hex(0xb8945a));
+    }
+    // a cart full of balls
+    let cart = t(7.4, 0.0, 10.2);
+    for (x, z) in [(-0.45f32, -0.3f32), (0.45, -0.3), (-0.45, 0.3), (0.45, 0.3)] {
+        dl.solid(Mesh::Cyl, cart * t(x, 0.45, z) * s(0.015, 0.8, 0.015), hex(0x888c90));
+        dl.solid(Mesh::Sphere, cart * t(x, 0.04, z) * su(0.04), hex(0x222222));
+    }
+    dl.solid(Mesh::Cube, cart * t(0.0, 0.2, 0.0) * s(0.95, 0.02, 0.65), hex(0x888c90));
+    for (k, (x, y, z)) in [(-0.27f32, 0.33f32, -0.15f32), (0.0, 0.33, -0.15), (0.27, 0.33, -0.15), (-0.27, 0.33, 0.15), (0.0, 0.33, 0.15), (0.27, 0.33, 0.15), (-0.13, 0.55, 0.0), (0.14, 0.55, 0.0), (0.0, 0.55, -0.2)].iter().enumerate() {
+        dl.push(Mesh::Sphere, cart * t(*x, *y, *z) * ry(k as f32 * 1.3) * rx(k as f32 * 0.7) * su(0.105), [0.55, 0.35, 0.0, 1.0], [kind::BALL, 0.0, 1.0, 0.0]);
+    }
+    // an agility ladder on the floor, cones round a drill
+    for side in [-0.25f32, 0.25] {
+        dl.push(Mesh::Cube, t(-3.0 + side, 0.004, -11.0) * s(0.03, 0.008, 3.6), [0.95, 0.8, 0.1, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+    }
+    for k in 0..8 {
+        dl.push(Mesh::Cube, t(-3.0, 0.006, -12.65 + k as f32 * 0.47) * s(0.5, 0.01, 0.04), [0.95, 0.8, 0.1, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+    }
+    for (x, z) in [(2.0f32, -11.8f32), (3.4, -11.0), (2.0, -10.2), (3.4, -9.4), (2.0, -8.6)] {
+        cone(dl, t(x, 0.0, z));
+    }
+    // fold-out bleachers in the corner
+    for k in 0..3 {
+        let (y, x) = (0.3 + k as f32 * 0.35, 8.55 - k as f32 * 0.45);
+        dl.solid(Mesh::Cube, t(x, y, -9.4) * s(0.42, 0.05, 4.4), wood);
+        dl.solid(Mesh::Cube, t(x + 0.2, y / 2.0, -9.4) * s(0.04, y, 4.4), hex(0x6a4a2a));
+    }
+    // the water cooler and its cups
+    let wc = t(-8.6, 0.0, 12.2);
+    dl.solid(Mesh::Cube, wc * t(0.0, 0.5, 0.0) * s(0.36, 1.0, 0.36), hex(0xe8e8e4));
+    dl.blend.push((Mesh::Cyl, inst(wc * t(0.0, 1.22, 0.0) * s(0.15, 0.44, 0.15), [0.35, 0.6, 0.9, 0.45], [kind::LIT, 0.2, 0.0, 0.0])));
+    dl.solid(Mesh::Cyl, wc * t(0.25, 0.75, 0.0) * s(0.04, 0.3, 0.04), hex(0xdddddd));
+    for k in 0..3 {
+        dl.solid(Mesh::Cyl, t(-8.2 + k as f32 * 0.12, 0.05, 12.0 - k as f32 * 0.2) * s(0.035, 0.1, 0.035), hex(0xf4f4f4));
+    }
+}
+
+/// More of the clubhouse: a neon, bunting, a bike on the wall, a nicked road sign, darts, a disco ball, a
+/// house plant that gave up.
+fn hub_decor(e: &mut Env, w: f32, l: f32, h: f32) {
+    {
+        let dl = e.wall(vec3(-1.0, 0.0, 0.0), vec3(w, 0.0, 0.0));
+        // PROOST in warm neon over the shelves
+        neon(dl, t(w - 0.05, 2.25, -2.55) * ry(-PI * 0.5), 0.24, "PROOST!", [1.0, 0.55, 0.12]);
+        // a bike hung on the wall, the Amsterdam way
+        let b = t(w - 0.2, 2.05, 1.75);
+        for z in [-0.52f32, 0.52] {
+            dl.solid(Mesh::RingThick, b * t(0.0, 0.0, z) * rz(PI * 0.5) * su(0.33), hex(0x1a1a1a));
+            dl.solid(Mesh::RingThin, b * t(0.0, 0.0, z) * rz(PI * 0.5) * su(0.3), hex(0xb0b4b8));
+        }
+        let frame = hex(0x2a5a3a);
+        for (a, c) in [(vec3(0.0, 0.0, -0.52), vec3(0.0, 0.32, -0.05)), (vec3(0.0, 0.32, -0.05), vec3(0.0, 0.35, 0.4)), (vec3(0.0, 0.0, -0.52), vec3(0.0, 0.0, 0.0)), (vec3(0.0, 0.0, 0.0), vec3(0.0, 0.35, 0.4)), (vec3(0.0, 0.35, 0.4), vec3(0.0, 0.0, 0.52)), (vec3(0.0, 0.0, 0.0), vec3(0.0, 0.32, -0.05))] {
+            rod(dl, b, a, c, 0.018, frame);
+        }
+        dl.solid(Mesh::Cube, b * t(0.0, 0.4, -0.08) * s(0.1, 0.04, 0.22), hex(0x3a2a1a));
+        dl.solid(Mesh::Cyl, b * t(0.0, 0.48, 0.42) * rx(PI * 0.5) * s(0.014, 0.5, 0.014), hex(0x888c90));
+    }
+    e.lights.push((vec3(w - 0.3, 2.35, -1.8), [1.0, 0.55, 0.2], 0.5));
+    {
+        // the back wall: a no-entry sign somebody took home one night, three darts in the board
+        let dl = e.wall(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -l));
+        dl.push(Mesh::Disc, t(-3.05, 2.3, -l + 0.08) * rx(PI * 0.5) * su(0.28), [0.75, 0.06, 0.05, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+        dl.push(Mesh::Cube, t(-3.05, 2.3, -l + 0.09) * s(0.36, 0.08, 0.01), [0.95, 0.95, 0.95, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+        for (x, y) in [(2.62f32, 1.83f32), (2.45, 1.7), (2.68, 1.64)] {
+            dl.solid(Mesh::Cyl, t(x, y, -l + 0.17) * rx(PI * 0.5 - 0.1) * s(0.006, 0.14, 0.006), hex(0x9a9ea2));
+            dl.solid(Mesh::Cone, t(x, y + 0.005, -l + 0.25) * rx(PI * 0.5) * s(0.02, 0.05, 0.004), hex(0xd8262a));
+        }
+    }
+    let dl = &mut e.list;
+    // bunting across the room in the two teams' colours
+    for (a, b) in [(vec3(-w + 0.1, h - 0.35, -l + 0.3), vec3(w - 0.1, h - 0.4, l - 0.6)), (vec3(w - 0.1, h - 0.35, -l + 0.3), vec3(-w + 0.1, h - 0.4, l - 0.6))] {
+        let n = 16;
+        let yaw = (b.x - a.x).atan2(b.z - a.z);
+        for k in 0..n {
+            let u = (k as f32 + 0.5) / n as f32;
+            let p = a.lerp(b, u) - vec3(0.0, (u * PI).sin() * 0.3, 0.0);
+            let col = if k % 2 == 0 { [0.91, 0.69, 0.16] } else { [0.18, 0.53, 0.72] };
+            dl.push(Mesh::Cone, t(p.x, p.y - 0.09, p.z) * ry(yaw + PI * 0.5) * rx(PI) * s(0.09, 0.18, 0.006), [col[0], col[1], col[2], 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
+        }
+    }
+    // a little disco ball by the bulb
+    dl.solid(Mesh::Cyl, t(-0.9, h - 0.2, 1.7) * s(0.004, 0.4, 0.004), hex(0x111111));
+    dl.push(Mesh::Sphere, t(-0.9, h - 0.45, 1.7) * su(0.1), [0.85, 0.87, 0.9, 1.0], [kind::LIT, 0.6, 1.0, 0.0]);
+    // the house plant nobody waters
+    let (px, pz) = (-3.15, 3.9);
+    dl.solid(Mesh::Cyl, t(px, 0.18, pz) * s(0.17, 0.36, 0.17), hex(0xa85f35));
+    for k in 0..5 {
+        let a = k as f32 * 1.3;
+        dl.push(Mesh::Leaves, t(px + a.cos() * 0.05, 0.42 + k as f32 * 0.03, pz + a.sin() * 0.05) * ry(a) * rz(0.6) * su(0.16), [0.32, 0.24, 0.12, 1.0], [kind::LEAF, 0.0, 1.0, 0.0]);
     }
 }

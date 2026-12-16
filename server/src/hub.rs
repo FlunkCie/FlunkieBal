@@ -23,6 +23,8 @@ pub enum Event {
     /// A phone's background check over plain HTTP (`NOTES_PATH`): the answer goes back as JSON, or
     /// None for a code and secret that aren't an account.
     Notes { req: NotesReq, reply: tokio::sync::oneshot::Sender<Option<String>> },
+    /// News over plain HTTP (`NEWS_PATH`): `{"sent": n}`, or None for a wrong key.
+    News { req: NewsReq, reply: tokio::sync::oneshot::Sender<Option<String>> },
 }
 
 /// Logins and sign-ups a connection may try per minute, and wrong passwords per username per 15 minutes.
@@ -67,8 +69,22 @@ struct Client {
     bugs: Vec<Instant>,
 }
 
+/// Someone looking for a match (`ToServer::Queue`).
+struct Looking {
+    conn: u64,
+    name: String,
+    look: [u8; 7],
+    wear: [u8; 8],
+    beer: u8,
+    ball: u8,
+    account: String,
+    since: Instant,
+}
+
 pub struct Hub {
     social: Social,
+    /// matchmaking: who's looking, longest first
+    queue: Vec<Looking>,
     clients: HashMap<u64, Client>,
     rooms: HashMap<String, Room>,
     next_seat: u32,
@@ -103,7 +119,7 @@ fn clean(s: &str) -> String {
 
 impl Hub {
     pub fn new(me: mpsc::UnboundedSender<Event>) -> Hub {
-        Hub { social: Social::load(), clients: HashMap::new(), rooms: HashMap::new(), next_seat: 0, seed: 0, played: 0, me, hashing: 0, fails: HashMap::new() }
+        Hub { social: Social::load(), queue: Vec::new(), clients: HashMap::new(), rooms: HashMap::new(), next_seat: 0, seed: 0, played: 0, me, hashing: 0, fails: HashMap::new() }
     }
     /// Hand what the friends logic wants said to whoever is online.
     fn deliver(&self, out_msgs: Vec<(String, FromServer)>) {
@@ -167,6 +183,7 @@ impl Hub {
                         warn!("server stalled: {:.0} ms between ticks ({} rooms)", dt * 1000.0, self.rooms.len());
                     }
                     self.tick_rooms(dt.min(0.1));
+                    self.matchmake();
                     if rates.elapsed().as_secs_f32() >= 1.0 {
                         rates = Instant::now();
                         for c in self.clients.values_mut() {
@@ -181,6 +198,7 @@ impl Hub {
                             self.deliver(m);
                         }
                         self.social.save_if_due();
+                        self.tell_queue();
                     }
                     if report.elapsed().as_secs() >= 60 {
                         report = Instant::now();
@@ -201,18 +219,25 @@ impl Hub {
         let mut dead = Vec::new();
         let mut said = Vec::new();
         for (code, r) in self.rooms.iter_mut() {
+            // a matched room's ratings as they are now, for evening out its teams before each match
+            if r.mm && r.phase == PHASE_LOBBY {
+                r.set_ratings(|a| self.social.rating(a));
+            }
             if !r.tick(dt) {
                 dead.push(code.clone());
             }
             if let Some(f) = r.finished.take() {
                 said.extend(self.social.record(&f));
             }
+            for (acc, n, why) in std::mem::take(&mut r.grants) {
+                said.extend(self.social.grant(&acc, n, &why));
+            }
         }
         for code in dead {
             if let Some(r) = self.rooms.remove(&code) {
                 info!("room={code} closed: nobody left ({})", r.summary());
                 // a match with bets nobody finished: called off
-                let bets: Vec<(String, u32)> = r.bets.iter().map(|b| (b.0.clone(), b.3)).collect();
+                let bets: Vec<(String, u32)> = r.bets.iter().map(|b| (b.0.clone(), b.3)).chain(r.side_bets.iter().map(|b| (b.0.clone(), b.3))).collect();
                 said.extend(self.social.refund(&bets));
                 for c in self.clients.values_mut() {
                     if c.seat.as_ref().map_or(false, |s| s.0 == code) {
@@ -233,10 +258,24 @@ impl Hub {
             }
             Event::Notes { req, reply } => {
                 let found = self.social.notes_for(&req.code, &req.secret, req.after, |r| self.room_open(r));
-                if found.is_none() {
-                    debug!("notes: a check for {} that isn't an account", req.code);
+                match &found {
+                    None => debug!("notes: a check for {} that isn't an account", req.code),
+                    // a phone's background check: logged, to see that phones do check
+                    Some(n) => info!("notes: background check by {} (after {}): {} new", req.code, req.after, n.len()),
                 }
                 let _ = reply.send(found.map(|notes| serde_json::to_string(&NotesResp { notes, build: APP_BUILD }).unwrap_or_default()));
+            }
+            Event::News { req, reply } => {
+                let key = std::env::var("FLUNKI_NEWS_KEY").unwrap_or_default();
+                if key.len() < 8 || req.key != key {
+                    warn!("news: turned down, wrong key");
+                    let _ = reply.send(None);
+                } else {
+                    let (sent, out) = self.social.news(&req.title, &req.text, &req.to);
+                    info!("news to {}: {sent} accounts: {} / {}", if req.to.is_empty() { "everyone" } else { req.to.as_str() }, req.title, req.text);
+                    self.deliver(out);
+                    let _ = reply.send(Some(format!("{{\"sent\":{sent}}}")));
+                }
             }
             Event::Close { conn, why } => self.closed(conn, why),
             Event::Stuck { conn } => {
@@ -336,7 +375,7 @@ impl Hub {
     }
     /// Can people still join this room?
     fn room_open(&self, room: &str) -> bool {
-        self.rooms.get(room).map_or(false, |r| r.phase != PHASE_PLAYING && r.seats.len() < MAX_PEOPLE)
+        self.rooms.get(room).map_or(false, |r| r.phase != PHASE_PLAYING && r.players() < r.max_people())
     }
     /// Just logged in: the invites that came while they were away, to rooms they can still join.
     fn logged_in(&mut self, conn: u64) {
@@ -345,7 +384,52 @@ impl Hub {
             self.tell(conn, &FromServer::Invited { code, name, room });
         }
     }
+    // ---------- matchmaking ----------
+    /// Everyone looking hears how many are, and how long they've waited.
+    fn tell_queue(&self) {
+        let n = self.queue.len() as u32;
+        for l in &self.queue {
+            self.tell(l.conn, &FromServer::Queued { n, wait: l.since.elapsed().as_secs() as u32 });
+        }
+    }
+    /// Enough people looking (`MM_MAX`), or two or more and the first has waited `MM_WAIT`: a room for them,
+    /// a random arena, teams evened out, and the match starting by itself after `MM_START`.
+    fn matchmake(&mut self) {
+        self.queue.retain(|l| self.clients.contains_key(&l.conn));
+        let ready = self.queue.len() >= MM_MAX || (self.queue.len() >= 2 && self.queue[0].since.elapsed().as_secs_f32() >= MM_WAIT);
+        if !ready || self.rooms.len() >= MAX_ROOMS {
+            return;
+        }
+        let take: Vec<Looking> = self.queue.drain(..self.queue.len().min(MM_MAX)).collect();
+        let code = self.new_code();
+        let seed = self.rand();
+        let mut r: Option<Room> = None;
+        for l in &take {
+            self.next_seat += 1;
+            let id = self.next_seat;
+            let token = self.token();
+            let Some(c) = self.clients.get_mut(&l.conn) else { continue };
+            c.seat = Some((code.clone(), id));
+            let cn = c.conn.clone();
+            let _ = cn.tx.send(out(&FromServer::Welcome { code: code.clone(), id, token: token.clone(), resumed: false }));
+            let room = r.get_or_insert_with(|| Room::new(code.clone(), id, seed));
+            room.add_seat(id, l.name.clone(), l.look, l.wear, l.beer, l.ball, token, cn, false);
+            room.set_account(id, Some(l.account.clone()));
+        }
+        let Some(mut room) = r else { return };
+        room.mm = true;
+        room.set_ratings(|a| self.social.rating(a));
+        room.balance();
+        room.arena = random_arena(seed).to_string();
+        room.auto_start = Some(Instant::now() + Duration::from_secs_f32(MM_START));
+        room.roster();
+        room.notice("Match found!", format!("{} players · starting in {:.0} s", room.players(), MM_START));
+        info!("room={code} made by matchmaking for {} ({})", take.len(), take.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", "));
+        self.rooms.insert(code, room);
+        self.tell_queue();
+    }
     fn closed(&mut self, conn: u64, why: &str) {
+        self.queue.retain(|l| l.conn != conn);
         let m = self.social.disconnect(conn);
         self.deliver(m);
         let Some(c) = self.clients.remove(&conn) else { return };
@@ -470,7 +554,7 @@ impl Hub {
                     let _ = me.send(Event::Checked { conn, user, code, name, ok });
                 });
             }
-            ToServer::SName { .. } | ToServer::SProgress { .. } | ToServer::SStatus { .. } | ToServer::FriendAdd { .. } | ToServer::FriendRemove { .. } | ToServer::Say { .. } | ToServer::ChatOpen { .. } | ToServer::FriendStats { .. } | ToServer::Invite { .. } | ToServer::Board { .. } | ToServer::Buy { .. } => {
+            ToServer::SName { .. } | ToServer::SProgress { .. } | ToServer::SStatus { .. } | ToServer::FriendAdd { .. } | ToServer::FriendRemove { .. } | ToServer::Say { .. } | ToServer::ChatOpen { .. } | ToServer::FriendStats { .. } | ToServer::Invite { .. } | ToServer::Board { .. } | ToServer::Buy { .. } | ToServer::Pic { .. } | ToServer::PicGet { .. } => {
                 let can_invite = if let ToServer::Invite { room, .. } = &m { self.room_open(room) } else { true };
                 match self.social.handle(conn, m, can_invite) {
                     Ok(out) => self.deliver(out),
@@ -478,11 +562,34 @@ impl Hub {
                 }
             }
             ToServer::Bug { v, text, info } => self.bug(conn, v, text, info),
+            ToServer::Earn { kind, a } => {
+                let out = self.social.earn(conn, kind, a);
+                self.deliver(out);
+            }
+            ToServer::Drill { kind, v } => self.social.drill(conn, kind, v),
+            ToServer::Queue { v, name, look, me, wear, beer, ball } => {
+                if !self.version_ok(conn, v) {
+                    return;
+                }
+                let Some(account) = self.social.verified(&me) else {
+                    self.tell(conn, &FromServer::Err { msg: "Log in to play online".into(), fatal: false });
+                    return;
+                };
+                self.leave_current(conn);
+                self.queue.retain(|l| l.conn != conn && l.account != account);
+                self.queue.push(Looking { conn, name: clean(&name), look, wear, beer, ball, account, since: Instant::now() });
+                debug!("conn={conn} looking for a match ({} looking)", self.queue.len());
+                self.tell_queue();
+            }
+            ToServer::Unqueue => {
+                self.queue.retain(|l| l.conn != conn);
+                self.tell(conn, &FromServer::Queued { n: 0, wait: 0 });
+            }
             ToServer::List => {
-                let rooms = self.rooms.iter().filter(|(_, r)| r.open && r.phase != PHASE_PLAYING && r.seats.len() < MAX_PEOPLE).map(|(c, r)| RoomInfo { code: c.clone(), name: r.host_name(), n: r.seats.len() }).take(20).collect();
+                let rooms = self.rooms.iter().filter(|(_, r)| r.open).map(|(c, r)| RoomInfo { code: c.clone(), name: r.host_name(), n: r.players(), playing: r.phase == PHASE_PLAYING || r.players() >= r.max_people() }).take(20).collect();
                 self.tell(conn, &FromServer::Rooms { rooms });
             }
-            ToServer::Host { v, name, look, me, wear } => {
+            ToServer::Host { v, name, look, me, wear, beer, ball } => {
                 if !self.version_ok(conn, v) {
                     return;
                 }
@@ -508,20 +615,19 @@ impl Hub {
                 let cn = c.conn.clone();
                 let addr = c.addr;
                 let _ = cn.tx.send(out(&FromServer::Welcome { code: code.clone(), id, token: token.clone(), resumed: false }));
-                r.add_seat(id, name.clone(), look, wear, token, cn);
+                r.add_seat(id, name.clone(), look, wear, beer, ball, token, cn, false);
                 r.set_account(id, Some(account));
                 info!("room={code} created by player={id} ({name}) from {addr}");
                 self.rooms.insert(code, r);
             }
-            ToServer::Join { v, code, name, look, me, wear } => {
+            ToServer::Join { v, code, name, look, me, wear, beer, ball, watch } => {
                 if !self.version_ok(conn, v) {
                     return;
                 }
                 let code = code.trim().to_uppercase();
                 let why = match self.rooms.get(&code) {
                     None => Some(format!("No match with code {code}")),
-                    Some(r) if r.seats.len() >= MAX_PEOPLE => Some("That match is full".to_string()),
-                    Some(r) if r.phase == PHASE_PLAYING => Some("That match has already started".to_string()),
+                    Some(r) if watch && r.seats.len() - r.players() >= MAX_WATCHERS => Some("Too many people are watching that match".to_string()),
                     _ if self.social.verified(&me).is_none() => Some("Log in to play online".to_string()),
                     _ => None,
                 };
@@ -542,9 +648,11 @@ impl Hub {
                 let _ = cn.tx.send(out(&FromServer::Welcome { code: code.clone(), id, token: token.clone(), resumed: false }));
                 let account = self.social.verified(&me);
                 let Some(r) = self.rooms.get_mut(&code) else { return };
-                r.add_seat(id, name.clone(), look, wear, token, cn);
+                // a match already on, or a full room: in to watch (a team can be picked in the next lobby)
+                let watch = watch || r.phase == PHASE_PLAYING || r.players() >= r.max_people();
+                r.add_seat(id, name.clone(), look, wear, beer, ball, token, cn, watch);
                 r.set_account(id, account);
-                info!("room={code} player={id} ({name}) joined from {addr} ({} people)", r.seats.len());
+                info!("room={code} player={id} ({name}) {} from {addr} ({} people)", if watch { "came to watch" } else { "joined" }, r.seats.len());
             }
             ToServer::Resume { v, code, token } => {
                 if !self.version_ok(conn, v) {
@@ -569,10 +677,28 @@ impl Hub {
                 let Some((code, id)) = seat else { return };
                 match other {
                     ToServer::Leave => self.leave_current(conn),
+                    ToServer::SideBet { team, coins } => {
+                        let Some(r) = self.rooms.get_mut(&code) else { return };
+                        // backing a team needs an account with the coins (they're taken at kickoff)
+                        let why = match r.account_of(id) {
+                            None if coins > 0 => Some("Log in to bet".to_string()),
+                            Some(a) if self.social.coins(&a) < coins => Some(format!("You haven't got {coins} coins")),
+                            _ => None,
+                        };
+                        match why {
+                            Some(msg) => r.send(id, &FromServer::Err { msg, fatal: false }),
+                            None => r.side_bet(id, team, coins),
+                        }
+                    }
                     ToServer::Start => {
                         let Some(r) = self.rooms.get_mut(&code) else { return };
                         let stake = r.stake;
-                        // with a bet, everyone must be able to pay it
+                        // with a bet, every player must have said yes, and be able to pay it
+                        let waiting = r.not_agreed();
+                        if stake > 0 && id == r.host && r.phase != PHASE_PLAYING && !waiting.is_empty() {
+                            r.notice("Not everyone's in on the bet", format!("Waiting for {}", waiting.join(", ")));
+                            return;
+                        }
                         let bettors = if stake > 0 && id == r.host && r.phase != PHASE_PLAYING {
                             let ok = r.bettors().and_then(|b| match b.iter().find(|x| self.social.coins(&x.0) < stake) {
                                 Some(x) => Err(format!("{} hasn't got {stake} coins", x.3)),
@@ -595,12 +721,30 @@ impl Hub {
                             self.played += 1;
                             let mut said = Vec::new();
                             for (acc, seat, team, _) in bettors {
-                                said.extend(self.social.stake(&acc, stake));
+                                said.extend(self.social.stake(&acc, stake, "Bet placed"));
                                 r.bets.push((acc, seat, team, stake));
                             }
                             if !r.bets.is_empty() {
-                                info!("room={code} bets {stake} coins each, pot {}", stake * r.bets.len() as u32);
+                                let pot = stake * r.bets.len() as u32;
+                                info!("room={code} bets {stake} coins each, pot {pot}");
+                                let how = BET_KINDS.iter().find(|k| k.0 == r.bet_kind).map_or("", |k| k.2);
+                                r.notice(format!("Pot: {pot} coins"), how);
                             }
+                            // side bets: those who can still pay them (and have an account) are in
+                            let sides = std::mem::take(&mut r.sides);
+                            for (seat, team, coins) in sides {
+                                let acc = r.account_of(seat);
+                                match acc.filter(|a| self.social.coins(a) >= coins) {
+                                    Some(a) => {
+                                        said.extend(self.social.stake(&a, coins, "Side bet placed"));
+                                        r.side_bets.push((a, seat, team, coins));
+                                    }
+                                    None => r.send(seat, &FromServer::Notice { title: "Side bet off".into(), sub: "Not enough coins for it".into() }),
+                                }
+                            }
+                            // the next lobby starts with the bets on the table again, nobody agreed
+                            r.agreed.clear();
+                            r.send_bets();
                             self.deliver(said);
                         }
                     }
@@ -613,11 +757,15 @@ impl Hub {
                                     r.roster();
                                 }
                             }
-                            ToServer::Config { arena, diff, stake } => r.config(id, arena, diff, stake),
+                            ToServer::Config { arena, diff, stake, bet, tourney } => r.config(id, arena, diff, stake, bet, tourney),
+                            ToServer::BetAgree { yes } => r.agree(id, yes),
                             ToServer::Team { team } => r.set_team(id, team),
+                            ToServer::Squad { squad } => r.set_squad(id, squad),
                             ToServer::Input { n, i } => r.input(id, n, i),
                             ToServer::Qm { i } => r.qm(id, i),
+                            ToServer::Chat { text } => r.chat(id, text),
                             ToServer::Emote { i } => r.emote(id, i),
+                            ToServer::Aim { p } => r.aim(id, p),
                             _ => {}
                         }
                     }

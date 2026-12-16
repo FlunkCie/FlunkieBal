@@ -207,3 +207,96 @@ impl Job {
         (self.step >= cue.steps()).then(|| std::mem::take(&mut self.clip))
     }
 }
+
+// ---------- the bank as shipped ----------
+
+/// Every take, rendered ahead of time (`tools/sounds.sh`) into one stereo MP3 that the game
+/// decodes at startup (the browser off the main thread, natively on the sound thread), so no
+/// device spends seconds synthesising. `sounds.txt` says where each take is in it.
+pub const MP3: &[u8] = include_bytes!("../../assets/sounds.mp3");
+pub const INDEX: &str = include_str!("../../assets/sounds.txt");
+/// A click at this sample of the stream, to find its start by whatever delay the decoder adds.
+const MARK: usize = 4410;
+/// Around each take: silence, or for a loop its own other end, so the codec sees it go round.
+const PAD: usize = 2048;
+
+pub struct Entry {
+    pub cue: Cue,
+    pub var: u32,
+    pub start: usize,
+    pub len: usize,
+    pub stereo: bool,
+    pub hash: u64,
+}
+
+/// What's in `sounds.txt`: a line per take, `Cue var start len stereo hash`.
+pub fn index(text: &str) -> Vec<Entry> {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let name = *f.first()?;
+            let cue = *ALL.iter().find(|c| format!("{c:?}") == name)?;
+            Some(Entry { cue, var: f.get(1)?.parse().ok()?, start: f.get(2)?.parse().ok()?, len: f.get(3)?.parse().ok()?, stereo: *f.get(4)? == "1", hash: u64::from_str_radix(f.get(5)?, 16).ok()? })
+        })
+        .collect()
+}
+
+/// A take's fingerprint, to tell whether the shipped bank is still what the code makes.
+pub fn hash(c: &Clip) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for x in c.l.iter().chain(c.r.iter()) {
+        for b in ((x * 32767.0) as i16).to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// The stream to encode (at `RATE`) and its index.
+pub fn stream(takes: &[(Cue, u32, Clip)]) -> (Clip, String) {
+    let mut s = Clip::default();
+    s.l.resize(MARK * 2, 0.0);
+    s.l[MARK - 1] = 0.5;
+    s.l[MARK] = 1.0;
+    s.l[MARK + 1] = 0.5;
+    s.r = s.l.clone();
+    let mut text = String::from("# made by tools/sounds.sh: cue take start length stereo hash\n");
+    for (cue, var, c) in takes {
+        let n = c.len();
+        let r = if c.is_stereo() { &c.r } else { &c.l };
+        let pad = |s: &mut Clip, from: usize| {
+            for k in 0..PAD {
+                let j = from + k;
+                let lp = cue.is_loop() && n >= PAD;
+                s.l.push(if lp { c.l[j % n] } else { 0.0 });
+                s.r.push(if lp { r[j % n] } else { 0.0 });
+            }
+        };
+        pad(&mut s, n.saturating_sub(PAD));
+        let start = s.len();
+        s.l.extend_from_slice(&c.l);
+        s.r.extend_from_slice(r);
+        pad(&mut s, 0);
+        text += &format!("{cue:?} {var} {start} {n} {} {:016x}\n", c.is_stereo() as u8, hash(c));
+    }
+    (s, text)
+}
+
+/// Cuts the takes out of the decoded stream (both channels at `RATE`).
+pub fn cut(l: &[f32], r: &[f32], index: &[Entry]) -> Vec<(Cue, u32, Clip)> {
+    let look = (MARK + 3000).min(l.len());
+    let Some(at) = (0..look).max_by(|a, b| l[*a].abs().total_cmp(&l[*b].abs())) else { return Vec::new() };
+    let off = at.saturating_sub(MARK);
+    index
+        .iter()
+        .filter_map(|e| {
+            let (a, b) = (e.start + off, e.start + off + e.len);
+            if b > l.len() || b > r.len() {
+                return None;
+            }
+            let c = Clip { l: l[a..b].to_vec(), r: if e.stereo { r[a..b].to_vec() } else { Vec::new() } };
+            Some((e.cue, e.var, c))
+        })
+        .collect()
+}

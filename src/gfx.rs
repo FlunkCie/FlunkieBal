@@ -63,8 +63,26 @@ pub enum Mesh {
     Leaves,
     /// the same clump with fewer, bigger leaves, for trees further off (picked in `render`)
     LeavesFar,
+    /// the moon's ground (`moon::terrain`)
+    Terrain,
+    /// an angular rock about a unit across (`moon::rock`)
+    Rock,
+    /// a half-litre beer bottle, real size, its base at the origin (`scene::bottle`): punt, body, shoulder,
+    /// long neck and the lip under the cap
+    Beer,
+    /// a 1.5 L water bottle, real size (`game::R`, `game::H`), its base at the origin: petal feet, ribs,
+    /// shoulder, neck and its ring; the cap is separate
+    Pet,
+    /// a 33 cl can, its base at the origin: the domed foot, the body, the neck in to the lid's rim
+    Can,
+    /// the Dutch 30 cl "pijpje": slim, a long sloping shoulder and neck (`scene::BEERS`)
+    Pijpje,
+    /// the 30 cl "steinie": squat, a short round shoulder and a short neck
+    Steinie,
+    /// the 45 cl swing-top "beugel": a fat body and a thick lip for the stopper's wire
+    Beugel,
 }
-const MESH_COUNT: usize = 14;
+const MESH_COUNT: usize = 22;
 
 pub mod kind {
     pub const LIT: f32 = 0.0;
@@ -81,6 +99,13 @@ pub mod kind {
     pub const PLASTER: f32 = 16.0;
     pub const ASPHALT: f32 = 17.0;
     pub const BEAM: f32 = 18.0;
+    pub const REGOLITH: f32 = 19.0;
+    /// glass (or clear plastic) and what's in it: drawn in the blend list, see `scene::glass`
+    pub const GLASS: f32 = 20.0;
+    /// a puff of smoke or dust (`m_puff`): blend list, a `Quad` billboard
+    pub const PUFF: f32 = 21.0;
+    /// a piece of one of the ball's speed streaks (`m_trail`, `scene::ball_fx`): add list, a `Quad` whose matrix holds its four corners
+    pub const TRAIL: f32 = 22.0;
 }
 
 /// An RGBA picture at half the size (a box filter, in sRGB: close enough for mipmaps).
@@ -163,6 +188,13 @@ pub struct FrameData {
     /// Off: no shadow map (nothing is drawn into it, the shader doesn't read it), no bloom.
     pub shadows: bool,
     pub bloom: bool,
+    /// the arena's `Look.lens`
+    pub lens: f32,
+    /// keep this frame's picture (before the arena behind the main menu changes) for `wipe`
+    pub capture: bool,
+    /// a transition from the kept picture to this one, across a slanted seam: where the seam is at
+    /// mid-height (0…1 across), and how far it leans (across, over the height); left of it is new
+    pub wipe: Option<(f32, f32)>,
 }
 
 // ---------- meshes ----------
@@ -378,6 +410,75 @@ pub(crate) fn mesh_geometry(m: Mesh) -> (Vec<Vec3>, Vec<Vec3>, Vec<u32>) {
     let v = &b.v[lo as usize..=hi as usize];
     (v.iter().map(|x| Vec3::from(x.pos)).collect(), v.iter().map(|x| Vec3::from(x.nrm)).collect(), idx.iter().map(|i| i - lo).collect())
 }
+/// Turn a profile (radius, height), from the middle of the bottom up to the middle of the top, round the
+/// y axis: smooth normals along it, uv = (round, height / top).
+fn lathe(prof: &[(f32, f32)], seg: u32) -> (Vec<Vertex>, Vec<u32>) {
+    let (mut v, mut ix) = (Vec::new(), Vec::new());
+    let top = prof.iter().map(|p| p.1).fold(0.0, f32::max).max(1e-6);
+    let n = prof.len();
+    for (k, &(r, y)) in prof.iter().enumerate() {
+        // the normal, square to the profile there (outwards)
+        let (a, b) = (prof[k.saturating_sub(1)], prof[(k + 1).min(n - 1)]);
+        let (dr, dy) = (b.0 - a.0, b.1 - a.1);
+        let nn = glam::Vec2::new(dy, -dr).normalize_or(glam::Vec2::Y);
+        for sg in 0..=seg {
+            let ph = sg as f32 / seg as f32 * std::f32::consts::TAU;
+            let (sx, cz) = (ph.sin(), ph.cos());
+            v.push(vx(Vec3::new(sx * r, y, cz * r), Vec3::new(sx * nn.x, nn.y, cz * nn.x), sg as f32 / seg as f32, y / top));
+        }
+    }
+    for k in 0..n as u32 - 1 {
+        for sg in 0..seg {
+            let a = k * (seg + 1) + sg;
+            let b = a + seg + 1;
+            // wound like the other meshes (the glass tells its near wall from its far one by this)
+            ix.extend([a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+    (v, ix)
+}
+/// The beer bottle's profile (metres): 6.5 cm across, 25 cm to the top of the lip.
+const BEER_PROFILE: &[(f32, f32)] = &[
+    (0.0, 0.006), (0.012, 0.0045), (0.022, 0.0), (0.0295, 0.0015), (0.0322, 0.007), (0.0325, 0.02), (0.0325, 0.148),
+    (0.0318, 0.158), (0.0295, 0.169), (0.0255, 0.18), (0.0205, 0.19), (0.0163, 0.2), (0.0142, 0.21), (0.0136, 0.222),
+    (0.0136, 0.233), (0.0152, 0.2345), (0.0156, 0.239), (0.0152, 0.243), (0.0138, 0.2445), (0.0, 0.2445),
+];
+fn pet_profile() -> Vec<(f32, f32)> {
+    let (r, h) = (crate::game::R, crate::game::H);
+    let mut p = vec![(0.0, 0.007), (0.018, 0.001), (0.03, 0.0), (0.04, 0.003), (r - 0.002, 0.012), (r, 0.024)];
+    // the ribs round the body
+    for y0 in [0.06f32, 0.09, 0.2] {
+        p.extend([(r, y0 - 0.006), (r - 0.0028, y0), (r, y0 + 0.006)]);
+    }
+    p.extend([
+        (r, 0.222), (r - 0.003, 0.238), (r - 0.011, 0.256), (r - 0.021, 0.272), (0.0175, 0.285), (0.0142, 0.293),
+        (0.0142, h - 0.022), (0.0185, h - 0.021), (0.0185, h - 0.018), (0.0142, h - 0.017), (0.0142, h - 0.01), (0.0, h - 0.01),
+    ]);
+    p
+}
+/// The pijpje's profile (metres): 5.8 cm across, 22 cm high.
+const PIJPJE_PROFILE: &[(f32, f32)] = &[
+    (0.0, 0.006), (0.011, 0.0045), (0.02, 0.0), (0.0265, 0.0015), (0.0288, 0.007), (0.029, 0.02), (0.029, 0.118),
+    (0.0284, 0.128), (0.0262, 0.142), (0.0225, 0.156), (0.0182, 0.168), (0.0148, 0.178), (0.0134, 0.188),
+    (0.0132, 0.209), (0.0148, 0.2105), (0.0152, 0.215), (0.0148, 0.2185), (0.0132, 0.22), (0.0, 0.22),
+];
+/// The steinie's profile (metres): 6.4 cm across, 18.5 cm high.
+const STEINIE_PROFILE: &[(f32, f32)] = &[
+    (0.0, 0.006), (0.013, 0.0045), (0.023, 0.0), (0.0295, 0.0015), (0.0318, 0.007), (0.032, 0.02), (0.032, 0.1),
+    (0.0312, 0.11), (0.0285, 0.12), (0.0235, 0.13), (0.0185, 0.138), (0.0158, 0.146), (0.015, 0.156),
+    (0.015, 0.174), (0.0166, 0.1755), (0.017, 0.18), (0.0166, 0.1835), (0.015, 0.185), (0.0, 0.185),
+];
+/// The beugel's profile (metres): 7 cm across, 25 cm to the top of the lip (the stopper sits on it).
+const BEUGEL_PROFILE: &[(f32, f32)] = &[
+    (0.0, 0.007), (0.015, 0.005), (0.026, 0.0), (0.033, 0.002), (0.0352, 0.009), (0.0355, 0.022), (0.0355, 0.148),
+    (0.0348, 0.16), (0.032, 0.175), (0.027, 0.19), (0.0215, 0.204), (0.0182, 0.216), (0.0172, 0.226),
+    (0.0172, 0.236), (0.0198, 0.238), (0.0205, 0.244), (0.0198, 0.25), (0.016, 0.252), (0.0, 0.252),
+];
+/// The can's profile (metres): 6.6 cm across, 11.5 cm high.
+const CAN_PROFILE: &[(f32, f32)] = &[
+    (0.0, 0.006), (0.02, 0.0045), (0.025, 0.0), (0.03, 0.0015), (0.033, 0.009), (0.033, 0.1), (0.0305, 0.108),
+    (0.0272, 0.1125), (0.0272, 0.115), (0.0262, 0.115), (0.0255, 0.111), (0.0, 0.111),
+];
 fn build_meshes() -> MeshBuf {
     let mut b = MeshBuf { v: Vec::new(), i: Vec::new(), ranges: [(0, 0, 0); MESH_COUNT], bounds: [(Vec3::ZERO, 0.0); MESH_COUNT] };
     let (v, i) = cube();
@@ -408,6 +509,22 @@ fn build_meshes() -> MeshBuf {
     b.add(Mesh::Leaves, v, i);
     let (v, i) = leaf_cluster(60, 1.55);
     b.add(Mesh::LeavesFar, v, i);
+    let (p, n, uv, i) = crate::moon::terrain_mesh();
+    b.add(Mesh::Terrain, p.iter().zip(n).zip(uv).map(|((p, n), uv)| Vertex { pos: *p, nrm: *n, uv: *uv }).collect(), i.clone());
+    let (p, n, i) = crate::moon::rock();
+    b.add(Mesh::Rock, p.into_iter().zip(n).map(|(p, n)| Vertex { pos: p, nrm: n, uv: [0.0; 2] }).collect(), i);
+    let (v, i) = lathe(BEER_PROFILE, 20);
+    b.add(Mesh::Beer, v, i);
+    let (v, i) = lathe(&pet_profile(), 24);
+    b.add(Mesh::Pet, v, i);
+    let (v, i) = lathe(CAN_PROFILE, 20);
+    b.add(Mesh::Can, v, i);
+    let (v, i) = lathe(PIJPJE_PROFILE, 20);
+    b.add(Mesh::Pijpje, v, i);
+    let (v, i) = lathe(STEINIE_PROFILE, 20);
+    b.add(Mesh::Steinie, v, i);
+    let (v, i) = lathe(BEUGEL_PROFILE, 22);
+    b.add(Mesh::Beugel, v, i);
     b
 }
 
@@ -434,14 +551,21 @@ pub struct Gfx {
     shadow_view: wgpu::TextureView,
     p_opaque: wgpu::RenderPipeline,
     /// opaque materials with their own, smaller shader: lit, lawn, sky, leaves (see `pipe_of`)
-    p_mat: [wgpu::RenderPipeline; 4],
+    p_mat: [wgpu::RenderPipeline; 5],
+    /// the moon's surface texture (`moon::surface`), filled the first time the moon is drawn
+    moon_tex: wgpu::Texture,
+    moon_bg: wgpu::BindGroup,
+    moon_ready: bool,
     p_blend: wgpu::RenderPipeline,
     p_add: wgpu::RenderPipeline,
+    /// `fs_fx` for the blend and the add pass
+    p_fx: [wgpu::RenderPipeline; 2],
     p_shadow: wgpu::RenderPipeline,
     p_blit: wgpu::RenderPipeline,
     p_bright: wgpu::RenderPipeline,
     p_down: wgpu::RenderPipeline,
     p_up: wgpu::RenderPipeline,
+    p_copy: wgpu::RenderPipeline,
     bloom_bgl: wgpu::BindGroupLayout,
     hdr: bool,
     color_fmt: wgpu::TextureFormat,
@@ -541,6 +665,9 @@ struct Targets {
     /// the chain, biggest first: its view, and the bind group to read it
     bloom: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
     resolved_bg: Option<wgpu::BindGroup>,
+    /// the kept picture for a transition (`FrameData::capture`), and reading the scene to copy it there
+    prev: wgpu::TextureView,
+    copy_bg: wgpu::BindGroup,
     /// every texture above, to free at once when the size changes (a browser would wait for its
     /// garbage collector, and a few resizes in a row run the GPU out of memory)
     texs: Vec<wgpu::Texture>,
@@ -636,13 +763,53 @@ impl Gfx {
             })
         };
         let p_opaque = mk("opaque", None, true, "fs_main");
-        let p_mat = ["fs_lit", "fs_lawn", "fs_sky", "fs_leaf"].map(|fs| mk(fs, None, true, fs));
+        // the moon's ground has a texture of its own (group 1), so a pipeline layout of its own
+        let moon_n = crate::moon::TEX as u32;
+        let moon_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("moon"),
+            size: wgpu::Extent3d { width: moon_n, height: moon_n, depth_or_array_layers: 1 },
+            mip_level_count: moon_n.ilog2() + 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let moon_view = moon_tex.create_view(&Default::default());
+        let moon_smp = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("moon smp"), address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: 8, ..Default::default() });
+        let moon_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("moon bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let moon_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("moon bg"),
+            layout: &moon_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&moon_view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&moon_smp) }],
+        });
+        let moon_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("moon pl"), bind_group_layouts: &[Some(&scene_bgl), Some(&moon_bgl)], immediate_size: 0 });
+        let p_regolith = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fs_regolith"),
+            layout: Some(&moon_pl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &bufs },
+            primitive: prim,
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FMT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_regolith"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let [a, b, c, d] = ["fs_lit", "fs_lawn", "fs_sky", "fs_leaf"].map(|fs| mk(fs, None, true, fs));
+        let p_mat = [a, b, c, d, p_regolith];
         let p_blend = mk("blend", Some(wgpu::BlendState::ALPHA_BLENDING), false, "fs_main");
         let additive = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         };
         let p_add = mk("add", Some(additive), false, "fs_main");
+        let p_fx = [mk("fx blend", Some(wgpu::BlendState::ALPHA_BLENDING), false, "fs_fx"), mk("fx add", Some(additive), false, "fs_fx")];
         let p_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
             layout: Some(&shadow_pl),
@@ -829,6 +996,7 @@ impl Gfx {
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 uni(2, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             ],
         });
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -855,6 +1023,7 @@ impl Gfx {
         };
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let (p_bright, p_down, p_up) = (bloom_p("fs_bright", None), bloom_p("fs_down", None), bloom_p("fs_up", Some(wgpu::BlendState { color: add, alpha: add })));
+        let p_copy = bloom_p("fs_copy", None);
         let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("blit pl"), bind_group_layouts: &[Some(&blit_bgl)], immediate_size: 0 });
         let p_blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit"),
@@ -869,9 +1038,9 @@ impl Gfx {
         });
         let blit_smp = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("blit smp"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let encode = if rs.target_format.is_srgb() { 0.0f32 } else { 1.0 };
-        let blit_cfg = device.create_buffer(&wgpu::BufferDescriptor { label: Some("blit cfg"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let blit_cfg = device.create_buffer(&wgpu::BufferDescriptor { label: Some("blit cfg"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         log::info!("renderer ready: {:?}, msaa {msaa}, hdr {hdr}, target {:?}", rs.adapter.get_info().backend, rs.target_format);
-        Gfx { vbuf, ibuf, ranges: mb.ranges, bounds: mb.bounds, inst_buf, inst_cap, globals_buf, shadow_globals_buf, scene_bg, shadow_bg, shadow_view, p_opaque, p_mat, p_blend, p_add, p_shadow, p_blit, p_bright, p_down, p_up, bloom_bgl, hdr, color_fmt, encode, blit_bgl, blit_smp, blit_cfg, msaa, targets: None, skin_v, skin_i, skin_buf, skin_bg, p_skin, p_skin_shadow, nat_v, nat_i, nat_ranges: nature.ranges.clone(), nat_bounds: nature.bounds.clone(), nat_bg, p_nature, p_nature_shadow, p_grass, grass_ibuf, timer: GpuTimer::new(device, &rs.queue) }
+        Gfx { vbuf, ibuf, ranges: mb.ranges, bounds: mb.bounds, inst_buf, inst_cap, globals_buf, shadow_globals_buf, scene_bg, shadow_bg, shadow_view, p_opaque, p_mat, moon_tex, moon_bg, moon_ready: false, p_blend, p_add, p_fx, p_shadow, p_blit, p_bright, p_down, p_up, p_copy, bloom_bgl, hdr, color_fmt, encode, blit_bgl, blit_smp, blit_cfg, msaa, targets: None, skin_v, skin_i, skin_buf, skin_bg, p_skin, p_skin_shadow, nat_v, nat_i, nat_ranges: nature.ranges.clone(), nat_bounds: nature.bounds.clone(), nat_bg, p_nature, p_nature_shadow, p_grass, grass_ibuf, timer: GpuTimer::new(device, &rs.queue) }
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) {
@@ -917,6 +1086,8 @@ impl Gfx {
             }
         }
         let resolved_bg = self.hdr.then(|| read(&resolved));
+        let copy_bg = read(&resolved);
+        let prev = tex("prev", self.color_fmt, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
         let bloom_view = bloom.first().map_or(&resolved, |b| &b.0);
         let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit bg"),
@@ -926,10 +1097,11 @@ impl Gfx {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blit_smp) },
                 wgpu::BindGroupEntry { binding: 2, resource: self.blit_cfg.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(bloom_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&prev) },
             ],
         });
         let texs = texs.into_inner();
-        self.targets = Some(Targets { size, color_ms, resolved, depth, blit_bg, bloom, resolved_bg, texs });
+        self.targets = Some(Targets { size, color_ms, resolved, depth, blit_bg, bloom, resolved_bg, prev, copy_bg, texs });
     }
 
     /// The park's plants and stones of one pass (0 shadow, 1 scene); bind group 0 is set already.
@@ -963,6 +1135,10 @@ impl Gfx {
             let k = mm.x_axis.truncate().length().max(mm.y_axis.truncate().length()).max(mm.z_axis.truncate().length());
             // leaves sway in the wind
             let sway = if i.params[0] == kind::LEAF { 0.05 } else { 0.0 };
+            // a trail piece's matrix is its corners: round the last one, a piece is far shorter than a metre
+            if i.params[0] == kind::TRAIL {
+                return (mm.w_axis.truncate(), 1.0);
+            }
             (mm.transform_point3(c), r * k + sway)
         };
         let mut casters: Vec<(Mesh, &Inst)> = Vec::new();
@@ -978,6 +1154,16 @@ impl Gfx {
                 // the lawn and the sky go last: whatever stands in front of them hides their pixels before they're shaded
                 let rank = if i.params[0] == kind::SKY { 2 } else if i.params[0] == kind::GRASS { 1 } else { 0 };
                 opaque.push((rank, pipe_of(i.params[0]), *m, i));
+            }
+        }
+        // glass with something in it casts a shadow too (a puff's params.z is its age: it never casts, or
+        // its whole card would, a big square shadow)
+        for (m, i) in &f.list.blend {
+            if f.shadows && i.params[2] >= 0.5 && i.params[0] != kind::PUFF {
+                let (c, r) = sphere(*m, i);
+                if light_fr.sees(c, r) {
+                    casters.push((*m, i));
+                }
             }
         }
         casters.sort_by_key(|(m, _)| *m);
@@ -1005,12 +1191,12 @@ impl Gfx {
             push(if rank == 0 { 1 } else { 4 }, pipe, m, i, &mut all, &mut runs);
         }
         for (_, m, i) in blend {
-            push(2, 0, m, i, &mut all, &mut runs);
+            push(2, pipe_of_fx(i.params[0]), m, i, &mut all, &mut runs);
         }
         for (m, i) in &f.list.add {
             let (c, r) = sphere(*m, i);
             if cam_fr.sees(c, r) {
-                push(3, 0, *m, i, &mut all, &mut runs);
+                push(3, pipe_of_fx(i.params[0]), *m, i, &mut all, &mut runs);
             }
         }
         // the park's plants and stones: what's in view and not too far, sorted by model
@@ -1098,7 +1284,9 @@ impl Gfx {
         }
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&gl));
         let b = gl.misc[2];
-        queue.write_buffer(&self.blit_cfg, 0, bytemuck::cast_slice(&[self.encode, if self.hdr { 1.0 } else { 0.0 }, if f.bloom { 0.05 } else { 0.0 }, 0.0, b, gl.grade[0], gl.grade[1], gl.grade[2]]));
+        let lens = if f.bloom { f.lens } else { 0.0 };
+        let aspect = size[0] as f32 / size[1].max(1) as f32;
+        queue.write_buffer(&self.blit_cfg, 0, bytemuck::cast_slice(&[self.encode, if self.hdr { 1.0 } else { 0.0 }, if f.bloom { 0.05 * (1.0 + 1.6 * lens) } else { 0.0 }, lens, b, gl.grade[0], gl.grade[1], gl.grade[2], aspect, if f.wipe.is_some() { 1.0 } else { 0.0 }, f.wipe.map_or(0.0, |w| w.0), f.wipe.map_or(0.0, |w| w.1)]));
         let nskin = f.list.skinned.len().min(MAX_SKINS);
 
         for (k, sd) in f.list.skinned.iter().take(nskin).enumerate() {
@@ -1110,14 +1298,37 @@ impl Gfx {
         }
         queue.write_buffer(&self.shadow_globals_buf, 0, bytemuck::bytes_of(&f.globals));
 
+        // the moon's texture, the first time the moon is drawn: with its mipmaps (averaged slopes and heights
+        // are what a smaller copy should hold)
+        if !self.moon_ready && runs.iter().any(|r| r.1 == 5) {
+            let mut level = crate::moon::surface_tex().to_vec();
+            let mut w = crate::moon::TEX as u32;
+            for mip in 0..self.moon_tex.mip_level_count() {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &self.moon_tex, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    &level,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(w) },
+                    wgpu::Extent3d { width: w, height: w, depth_or_array_layers: 1 },
+                );
+                if w > 1 {
+                    level = half(&level, w as usize, w as usize);
+                    w /= 2;
+                }
+            }
+            self.moon_ready = true;
+        }
+        let moon_bg = &self.moon_bg;
         // `pipes`: switch to each run's own pipeline (the opaque passes); without, the one already set is used
-        let draw = |rp: &mut wgpu::RenderPass<'_>, ranges: &[(u32, u32, i32); MESH_COUNT], pass: u8, pipes: Option<(&wgpu::RenderPipeline, &[wgpu::RenderPipeline; 4])>| {
+        let draw = |rp: &mut wgpu::RenderPass<'_>, ranges: &[(u32, u32, i32); MESH_COUNT], pass: u8, pipes: Option<(&wgpu::RenderPipeline, &[wgpu::RenderPipeline])>| {
             let mut cur = u8::MAX;
             for r in runs.iter().filter(|r| r.0 == pass) {
                 if let Some((generic, mat)) = pipes {
                     if r.1 != cur {
                         cur = r.1;
                         rp.set_pipeline(if cur == 0 { generic } else { &mat[cur as usize - 1] });
+                        if cur == 5 && mat.len() == 5 {
+                            rp.set_bind_group(1, moon_bg, &[]);
+                        }
                     }
                 }
                 let (first, count, base) = ranges[r.2 as usize];
@@ -1209,10 +1420,8 @@ impl Gfx {
         rp.set_vertex_buffer(0, self.vbuf.slice(..));
         rp.set_vertex_buffer(1, self.inst_buf.slice(..));
         rp.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-        rp.set_pipeline(&self.p_blend);
-        draw(&mut rp, &self.ranges, 2, None);
-        rp.set_pipeline(&self.p_add);
-        draw(&mut rp, &self.ranges, 3, None);
+        draw(&mut rp, &self.ranges, 2, Some((&self.p_blend, std::slice::from_ref(&self.p_fx[0]))));
+        draw(&mut rp, &self.ranges, 3, Some((&self.p_add, std::slice::from_ref(&self.p_fx[1]))));
         drop(rp);
         if let Some(tm) = self.timer.as_mut() {
             tm.end(enc);
@@ -1245,16 +1454,36 @@ impl Gfx {
                 pass(enc, &self.p_up, &t.bloom[i + 1].1, &t.bloom[i].0, true);
             }
         }
+        // 4) keep this picture for a transition to the next one
+        if f.capture {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("keep"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.prev, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(&self.p_copy);
+            rp.set_bind_group(0, &t.copy_bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
     }
 }
 
 /// Which opaque pipeline draws a material: 0 the shader with every material, 1.. one of `Gfx::p_mat`.
+/// The effects (puffs, the ball's streaks) have their own fragment entry point, `fs_fx`, in the blend and add passes.
+fn pipe_of_fx(k: f32) -> u8 {
+    (k >= kind::PUFF && k <= kind::TRAIL) as u8
+}
+
 fn pipe_of(k: f32) -> u8 {
     match k as u32 {
         0 => 1,
         3 => 2,
         5 => 3,
         14 => 4,
+        19 => 5,
         _ => 0,
     }
 }
@@ -1314,6 +1543,53 @@ mod shader_tests {
                 let mut w = naga::back::glsl::Writer::new(&mut out, &module, &info, &opts, &pipe, naga::proc::BoundsCheckPolicies::default()).unwrap_or_else(|e| panic!("{name}/{}: {e:?}", ep.name));
                 w.write().unwrap_or_else(|e| panic!("{name}/{}: {e:?}", ep.name));
             }
+            mixed_bitwise(name, src);
+        }
+    }
+    /// Chrome's WebGPU (Tint) turns down `a * b ^ c`: a bitwise operator (`^`, `|`, `&`) next to any other
+    /// one without brackets round it. naga takes it, so it's checked here, a line at a time.
+    fn mixed_bitwise(name: &str, src: &str) {
+        for (n, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let b = code.as_bytes();
+            // the operators at each bracket depth
+            let mut stack: Vec<(bool, bool)> = vec![(false, false)];
+            let mut bad = false;
+            let mut i = 0;
+            let mut prev_operand = false;
+            while i < b.len() {
+                let c = b[i] as char;
+                let two = if i + 1 < b.len() { &code[i..i + 2] } else { "" };
+                if two == "&&" || two == "||" || two == "<<" || two == ">>" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "->" {
+                    if two == "<<" || two == ">>" {
+                        stack.last_mut().unwrap().1 = true;
+                    }
+                    i += 2;
+                    prev_operand = false;
+                    continue;
+                }
+                match c {
+                    '(' | '[' => stack.push((false, false)),
+                    ')' | ']' => {
+                        let g = stack.pop().unwrap_or_default();
+                        bad |= g.0 && g.1;
+                        if stack.is_empty() {
+                            stack.push((false, false));
+                        }
+                    }
+                    '^' | '|' | '&' => stack.last_mut().unwrap().0 = true,
+                    '*' | '/' | '%' | '+' => stack.last_mut().unwrap().1 = true,
+                    '-' if prev_operand => stack.last_mut().unwrap().1 = true,
+                    _ => {}
+                }
+                if !c.is_whitespace() {
+                    prev_operand = c.is_alphanumeric() || c == '_' || c == ')' || c == ']' || c == '.';
+                }
+                i += 1;
+            }
+            let g = stack[0];
+            bad |= g.0 && g.1;
+            assert!(!bad, "{name}.wgsl line {}: put brackets round the bitwise part (Chrome's WebGPU won't take it): {}", n + 1, line.trim());
         }
     }
 }

@@ -30,6 +30,11 @@ mod sock {
             let on_msg = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
                 if let Ok(e) = e.dyn_into::<web_sys::MessageEvent>() {
                     if let Some(s) = e.data().as_string() {
+                        // a tab in the background draws no frames, so nobody reads the inbox: the
+                        // notification is shown from here, at once
+                        if s.starts_with(r#"{"t":"note""#) {
+                            crate::app::web_note_json(&s);
+                        }
                         // stamped on arrival: a slow frame says nothing about the connection
                         ib.borrow_mut().push_back((s, js_sys::Date::now()));
                     }
@@ -168,6 +173,8 @@ mod sock {
                     #[cfg(target_os = "android")]
                     if t.starts_with(r#"{"t":"note""#) {
                         crate::android::note_json(&t);
+                    } else if t.starts_with(r#"{"t":"latest""#) {
+                        crate::android::latest_json(&t);
                     }
                     // stamped on arrival: a slow frame says nothing about the connection
                     if let Ok(mut q) = inbox.lock() {
@@ -384,14 +391,51 @@ pub struct Net {
     pub reconnect: Option<Reconnect>,
     /// everyone's round trip (ms) and connection state, from the server
     pub status: Vec<(u32, u16, u8)>,
+    /// what's been said in this room (typed), oldest first, the last `CHAT_KEEP`
+    pub chat: Vec<ChatLine>,
+    /// lines from others not looked at yet (the badge on the chat button)
+    pub unread: usize,
+    /// the bets on the table, as the server last said (`FromServer::Bets`)
+    pub bet: BetState,
+    /// the kind of bet the host last asked for
+    pub bet_kind: u8,
+    /// the lobby's tournament setting (0: an ordinary match), as the server says and as the host last asked
+    pub tourney_size: u8,
+    pub tourney_asked: u8,
+    /// the arena the host last asked for ("random" too)
+    pub arena_asked: String,
+    /// the room's tournament, while one is on (and its end, until the next)
+    pub tourney: Option<Tourney>,
+    /// matchmaking made this room
+    pub mm: bool,
+    /// looking for a match: how many are, and since when (our clock)
+    pub queued: Option<(u32, f64)>,
 }
+#[derive(Clone, Default)]
+pub struct BetState {
+    pub kind: u8,
+    pub stake: u32,
+    pub agreed: Vec<u32>,
+    pub sides: Vec<(u32, u8, u32)>,
+}
+
+/// A line of a room's chat: who said it (as they were called then, and their team) and when (`app.time`).
+#[derive(Clone)]
+pub struct ChatLine {
+    pub from: u32,
+    pub name: String,
+    pub team: u8,
+    pub text: String,
+    pub at: f64,
+}
+pub const CHAT_KEEP: usize = 40;
 
 impl Net {
     pub fn connect(url: &str, now: f64) -> Result<Net, String> {
         let url = url.trim();
         let mut sock = Socket::connect(url)?;
         sock.keepalive();
-        Ok(Net { sock, url: url.into(), id: 0, code: String::new(), token: String::new(), in_room: false, host_id: 0, phase: PHASE_LOBBY, rooms: Vec::new(), members: Vec::new(), arena: "vondel".into(), diff: 1, open: false, stake: 0, ping_t: -10.0, pending: Vec::new(), rtt: 0.0, last_rx: now, opened: now, reconnect: None, status: Vec::new() })
+        Ok(Net { sock, url: url.into(), id: 0, code: String::new(), token: String::new(), in_room: false, host_id: 0, phase: PHASE_LOBBY, rooms: Vec::new(), members: Vec::new(), arena: "vondel".into(), diff: 1, open: false, stake: 0, ping_t: -10.0, pending: Vec::new(), rtt: 0.0, last_rx: now, opened: now, reconnect: None, status: Vec::new(), chat: Vec::new(), unread: 0, bet: BetState::default(), bet_kind: 0, tourney_size: 0, tourney_asked: 0, arena_asked: String::new(), tourney: None, mm: false, queued: None })
     }
     /// Out of the room; the connection stays for the next one.
     pub fn leave_room(&mut self) {
@@ -404,6 +448,26 @@ impl Net {
         self.status.clear();
         self.phase = PHASE_LOBBY;
         self.open = false;
+        self.chat.clear();
+        self.unread = 0;
+        self.bet = BetState::default();
+        self.bet_kind = 0;
+        self.tourney_size = 0;
+        self.tourney_asked = 0;
+        self.arena_asked.clear();
+        self.tourney = None;
+        self.mm = false;
+    }
+    /// Keep a line of chat, from a member of this room.
+    pub fn said(&mut self, from: u32, text: String, now: f64) {
+        let Some(m) = self.members.iter().find(|m| m.id == from) else { return };
+        self.chat.push(ChatLine { from, name: m.name.clone(), team: m.team, text, at: now });
+        if from != self.id {
+            self.unread += 1;
+        }
+        if self.chat.len() > CHAT_KEEP {
+            self.chat.remove(0);
+        }
     }
     pub fn host(&self) -> bool {
         self.in_room && self.host_id == self.id

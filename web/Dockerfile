@@ -13,7 +13,9 @@ COPY web web
 RUN cargo build --release --lib --target wasm32-unknown-unknown \
  && wasm-bindgen --target web --no-typescript --out-dir dist target/wasm32-unknown-unknown/release/flunkiebal.wasm \
  && V=$(sha256sum dist/flunkiebal_bg.wasm | cut -c1-12) \
- && sed "s/__BUILD__/$V/g" web/index.html > dist/index.html
+ && sed "s/__BUILD__/$V/g" web/index.html > dist/index.html \
+ && cp web/sw.js dist/ \
+ && echo "{\"build\":$(sed -n 's/^pub const APP_BUILD: u32 = \([0-9]*\);/\1/p' core/src/proto.rs)}" > dist/version.json
 
 FROM nginx:alpine
 COPY web/nginx.conf /etc/nginx/conf.d/default.conf
