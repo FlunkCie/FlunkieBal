@@ -2126,6 +2126,72 @@ fn pause_btn(sr: Rect) -> Rect {
 pub(crate) fn cine_btn(sr: Rect) -> Rect {
     pause_btn(sr).translate(vec2(-BTN - 8.0, 0.0))
 }
+/// AR on and off, left of the camera button (and the button to move the match under it); on a narrow
+/// screen, where that would touch the score bug, a row lower, clear of the ping.
+pub(crate) fn ar_btn(sr: Rect) -> Rect {
+    let r = cine_btn(sr).translate(vec2(-BTN - 8.0, 0.0));
+    if r.left() - sr.left() >= 232.0 {
+        return r;
+    }
+    Rect::from_min_size(pos2(sr.right() - 12.0 - 80.0 - BTN, sr.top() + BTN_Y + BTN + 8.0), vec2(BTN, BTN))
+}
+/// AR: what to do next, or what's wrong.
+fn ar_hint(app: &FlunkiApp) -> Option<(String, bool)> {
+    use crate::ar::Status;
+    let a = app.ar.as_ref()?;
+    Some(match a.status {
+        Status::Starting => ("Starting the camera…".into(), false),
+        Status::Denied => ("AR needs the camera: allow it in the phone's settings".into(), true),
+        Status::Installing => ("Install Google Play Services for AR, then come back".into(), false),
+        Status::Unsupported => ("This phone can't do AR".into(), true),
+        Status::CamError => ("The camera won't start: is another app using it?".into(), true),
+        // the big card in the middle says what to do (`ar_prompt`)
+        Status::Scanning => return None,
+        // ARCore's reasons: insufficient light, excessive motion, insufficient features, camera unavailable
+        Status::Lost(2) => ("Too dark to see the room".into(), true),
+        Status::Lost(3) => ("Moving too fast: slow down".into(), true),
+        Status::Lost(4) => ("Can't see enough of the room: point at something with detail".into(), true),
+        Status::Lost(5) => ("The camera went away".into(), true),
+        Status::Lost(_) => ("Finding the room again…".into(), true),
+        Status::Tracking => return None,
+    })
+}
+/// AR: what to do now, big, in the middle of the screen: finding the floor, putting the match down, moving it.
+fn ar_prompt(app: &FlunkiApp, p: &egui::Painter, sr: Rect) {
+    use crate::ar::{Mode, Status};
+    let Some(a) = app.ar.as_ref() else { return };
+    let (head, lines, tap): (&str, &[&str], bool) = match (a.status, a.mode) {
+        (Status::Scanning, _) => ("FINDING THE FLOOR", &["Point the phone at the floor", "and move it slowly from side to side"], false),
+        (Status::Tracking, Mode::Stand) => ("TAP TO START HERE", &["You stand on your player's spot", "Face where the bottle should go"], true),
+        (Status::Tracking, Mode::Edit) => ("MOVE THE PITCH", &["Drag it · pinch to resize · twist to turn", "It stays on the floor or a table"], true),
+        _ => return,
+    };
+    let pulse = 0.5 + 0.5 * (app.time as f32 * 4.0).sin();
+    // under the AR buttons' column, over the middle of the screen
+    let c = pos2(sr.center().x, (sr.top() + sr.height() * 0.48).max(sr.top() + 360.0));
+    let w = (sr.width() - 40.0).min(340.0);
+    let r = Rect::from_center_size(c, vec2(w, if tap { 150.0 } else { 112.0 }));
+    p.rect_filled(r, 14.0, Color32::from_rgba_unmultiplied(0x0f, 0x2a, 0x1c, 215));
+    p.rect_stroke(r, 14.0, Stroke::new(2.0, fade(GOLD, 0.5 + 0.5 * pulse)), StrokeKind::Inside);
+    let f = anton(28.0);
+    p.text(pos2(c.x, r.top() + 30.0), Align2::CENTER_CENTER, fit(p, head, f.clone(), w - 24.0), f, GOLD);
+    for (i, l) in lines.iter().enumerate() {
+        p.text(pos2(c.x, r.top() + 62.0 + i as f32 * 20.0), Align2::CENTER_CENTER, *l, FontId::proportional(15.0), Color32::WHITE);
+    }
+    if tap {
+        // a finger tapping: a dot and a ring that grows out of it
+        let tc = pos2(c.x, r.bottom() - 26.0);
+        let k = (app.time as f32 * 1.2).fract();
+        p.circle_stroke(tc, 8.0 + 14.0 * k, Stroke::new(2.5, fade(Color32::WHITE, 1.0 - k)));
+        p.circle_filled(tc, 8.0, Color32::WHITE);
+    } else {
+        // searching: three dots
+        for i in 0..3 {
+            let on = ((app.time as f32 * 2.5) as i32).rem_euclid(3) == i;
+            p.circle_filled(pos2(c.x - 16.0 + i as f32 * 16.0, r.bottom() - 20.0), 4.5, if on { GOLD } else { fade(Color32::WHITE, 0.4) });
+        }
+    }
+}
 /// The lowest the stack of hints, news and chat may come down to.
 fn bottom_line(app: &FlunkiApp, ctx: &egui::Context, sr: Rect) -> f32 {
     let mut y = sr.bottom() - BOTTOM_H;
@@ -2165,10 +2231,16 @@ fn hud(app: &mut FlunkiApp, ctx: &egui::Context, p: &egui::Painter, sr: Rect) {
     let big = net_hud(app, p, sr);
     // the stack over the controls, from the bottom up
     let mut y = bottom_line(app, ctx, sr);
+    if app.screen == Screen::Playing {
+        ar_prompt(app, p, sr);
+        if let Some((txt, warn)) = ar_hint(app) {
+            y = hint_pill(p, sr, y, txt, warn) - 6.0;
+        }
+    }
     if !clean {
         let mut pills: Vec<(String, bool)> = Vec::new();
         let g = &app.game;
-        if g.local_aiming() && app.screen == Screen::Playing {
+        if g.local_aiming() && app.screen == Screen::Playing && !app.ar_placing() {
             let spin = app.flick.as_ref().map_or(0.0, |f| f.spin);
             let curve = spin.abs() >= crate::app::SPIN_CURVE;
             let txt = if curve {
@@ -2529,9 +2601,7 @@ fn pad_hint(app: &FlunkiApp, t: usize) -> String {
     let g = &app.game;
     let Some(k) = app.lead(t) else { return String::new() };
     let rc = &g.teams[t].rc[k];
-    if rc.lock > 0.0 {
-        "Autoclicker blocked".to_string()
-    } else if g.false_start_window(t) {
+    if g.false_start_window(t) {
         "Wait for the hit…".to_string()
     } else if rc.msg_t > 0.0 {
         rc.msg.clone()
@@ -2805,6 +2875,23 @@ fn controls(app: &FlunkiApp, p: &egui::Painter, sr: Rect) {
                 p.circle_filled(c.rect.center(), rad, if on { GOLD } else { PANEL });
                 p.circle_stroke(c.rect.center(), rad, Stroke::new(1.0, Color32::from_white_alpha(60)));
                 p.text(c.rect.center(), Align2::CENTER_CENTER, VIDEO, FontId::proportional(20.0), if on { INK } else { Color32::WHITE });
+            }
+            CtlKind::Ar | CtlKind::ArMove | CtlKind::ArStand | CtlKind::ArView => {
+                let editing = app.ar.as_ref().map_or(false, |a| a.mode == crate::ar::Mode::Edit);
+                let on = matches!(c.kind, CtlKind::Ar) && app.ar.is_some() || matches!(c.kind, CtlKind::ArMove) && editing;
+                let rad = c.rect.width() * 0.5;
+                p.circle_filled(c.rect.center(), rad, if on { GOLD } else { PANEL });
+                p.circle_stroke(c.rect.center(), rad, Stroke::new(1.0, Color32::from_white_alpha(60)));
+                let icon = match c.kind {
+                    CtlKind::Ar => AR,
+                    CtlKind::ArMove if editing => CHECK,
+                    CtlKind::ArMove => MOVE,
+                    // what a tap switches to
+                    CtlKind::ArView if app.ar.as_ref().map_or(false, |a| a.arena) => CAMERA,
+                    CtlKind::ArView => TREE,
+                    _ => USER,
+                };
+                p.text(c.rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(20.0), if on { INK } else { Color32::WHITE });
             }
             CtlKind::Qm | CtlKind::Emote => {
                 p.circle_filled(c.rect.center(), 26.0, PANEL);
@@ -3310,6 +3397,21 @@ fn status_text(f: &crate::net::Friend) -> (&'static str, Color32) {
 /// What each build brought, newest first: shown once after updating (`FlunkiApp::patch_from`).
 /// Add a line for every release (`proto::APP_BUILD`).
 pub const PATCH_NOTES: &[(u32, &[&str])] = &[
+    (
+        44,
+        &[
+            "No more autoclicker check: fast tapping on DRINK and the run pads is never blocked",
+            "AR: you're always the one throwing. The match slides so your next thrower stands where you do",
+            "AR: a big card says when to tap to start, and you can't throw by accident while placing",
+        ],
+    ),
+    (
+        43,
+        &[
+            "AR on Android: play life-size on your own floor, from your own player's spot. Tap the AR button in a match",
+            "Move, resize and turn the pitch onto the floor or a table, or see the arena round you while you look about",
+        ],
+    ),
     (
         42,
         &[

@@ -1,6 +1,7 @@
 //! FlunkieBal: the Dutch park drinking game, in Rust with wgpu.
 pub use flunkiebal_core::{anim, game, icons};
 pub mod app;
+pub mod ar;
 pub mod arenas;
 pub mod body;
 pub mod audio;

@@ -76,6 +76,14 @@ pub(crate) enum CtlKind {
     Emote,
     /// cinematic camera on/off
     Cine,
+    /// AR on/off
+    Ar,
+    /// AR: move the match by hand (and, while moving it, put it down)
+    ArMove,
+    /// AR, moving it: back to life-size round you
+    ArStand,
+    /// AR: the camera's picture or the arena round you
+    ArView,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Ctl {
@@ -119,6 +127,9 @@ pub(crate) const SPIN_CURVE: f32 = game::CURVE_MIN;
 pub(crate) enum PressUse {
     Flick,
     Drink(usize),
+    /// AR: a tap that puts the match down, unless it moves (then it's a drag, from where it was last)
+    ArTap(Pos2),
+    ArDrag(Pos2),
     Other,
 }
 
@@ -244,6 +255,10 @@ pub struct FlunkiApp {
     pub(crate) rewards: std::collections::VecDeque<(Reward, String, f32)>,
     /// cinematic mode: the camera films the match behind the menu, no buttons (`cine`)
     pub(crate) cine: Option<crate::cine::Cine>,
+    /// AR: you on your player's spot, life-size, through the phone's camera (`ar`)
+    pub(crate) ar: Option<crate::ar::Ar>,
+    /// AR: the whole screen, which the camera's picture fills (where touches land in it)
+    ar_screen: Rect,
     /// a spectator's camera (`cine::Spect`)
     pub(crate) spect: crate::cine::Spect,
     /// dust from running feet (`dust`)
@@ -422,7 +437,7 @@ impl FlunkiApp {
             cam_pos: vec3(0.0, 6.0, 14.0),
             cam_look: Vec3::ZERO,
             cam_snap: true,
-            cam: Cam { pos: vec3(0.0, 6.0, 14.0), look: Vec3::ZERO, fov: 0.9, aspect: 1.0 },
+            cam: Cam { pos: vec3(0.0, 6.0, 14.0), look: Vec3::ZERO, fov: 0.9, aspect: 1.0, vp: None },
             flick: None,
             presses: Vec::new(),
             touch_seen: false,
@@ -468,6 +483,8 @@ impl FlunkiApp {
             rewards: Default::default(),
             dust: Default::default(),
             cine: None,
+            ar: None,
+            ar_screen: Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)),
             spect: Default::default(),
             qm_muted: false,
             chat_in: String::new(),
@@ -1048,7 +1065,7 @@ impl FlunkiApp {
     pub(crate) fn controls(&self, sr: Rect) -> Vec<Ctl> {
         let mut v = self.all_controls(sr);
         if self.cine_clean() {
-            v.retain(|c| matches!(c.kind, CtlKind::Drink(_) | CtlKind::Pad(..) | CtlKind::Cine));
+            v.retain(|c| matches!(c.kind, CtlKind::Drink(_) | CtlKind::Pad(..) | CtlKind::Cine | CtlKind::Ar | CtlKind::ArMove | CtlKind::ArStand | CtlKind::ArView));
         }
         v
     }
@@ -1082,9 +1099,21 @@ impl FlunkiApp {
         if self.qm_available() {
             v.push(Ctl { kind: CtlKind::Qm, rect: Rect::from_center_size(pos2(sr.left() + 40.0, y), vec2(52.0, 52.0)), round: true });
             // emotes need a player of your own to do them; a spectator has cameras of their own
-            if !self.spectating() {
+            if !self.spectating() && self.ar.is_none() {
                 v.push(Ctl { kind: CtlKind::Cine, rect: crate::ui::cine_btn(sr), round: true });
                 v.push(Ctl { kind: CtlKind::Emote, rect: Rect::from_center_size(pos2(sr.left() + 40.0, y - 62.0), vec2(52.0, 52.0)), round: true });
+            }
+        }
+        if self.ar_available() {
+            let r = crate::ui::ar_btn(sr);
+            v.push(Ctl { kind: CtlKind::Ar, rect: r, round: true });
+            if let Some(a) = self.ar.as_ref().filter(|a| a.field.is_some() && a.status == crate::ar::Status::Tracking) {
+                let below = |k: f32| r.translate(vec2(0.0, (r.height() + 8.0) * k));
+                v.push(Ctl { kind: CtlKind::ArMove, rect: below(1.0), round: true });
+                v.push(Ctl { kind: CtlKind::ArView, rect: below(2.0), round: true });
+                if a.mode == crate::ar::Mode::Edit {
+                    v.push(Ctl { kind: CtlKind::ArStand, rect: below(3.0), round: true });
+                }
             }
         }
         v
@@ -1222,7 +1251,38 @@ impl FlunkiApp {
                     self.cine_toggle();
                     self.presses.push((id, PressUse::Other));
                 }
+                CtlKind::Ar => {
+                    self.ar_toggle(false);
+                    self.presses.push((id, PressUse::Other));
+                }
+                CtlKind::ArMove => {
+                    if let Some(a) = self.ar.as_mut() {
+                        if a.mode == crate::ar::Mode::Edit {
+                            a.tap();
+                        } else {
+                            a.edit();
+                        }
+                    }
+                    self.presses.push((id, PressUse::Other));
+                }
+                CtlKind::ArStand => {
+                    if let Some(a) = self.ar.as_mut() {
+                        a.stand();
+                    }
+                    self.presses.push((id, PressUse::Other));
+                }
+                CtlKind::ArView => {
+                    if let Some(a) = self.ar.as_mut() {
+                        a.arena = !a.arena;
+                    }
+                    self.presses.push((id, PressUse::Other));
+                }
             }
+            return;
+        }
+        // AR, placing the match: a tap puts it down, a drag moves it; nothing gets thrown meanwhile
+        if self.ar.as_ref().map_or(false, |a| a.mode != crate::ar::Mode::Placed) {
+            self.presses.push((id, PressUse::ArTap(p)));
             return;
         }
         if self.game.local_aiming() && p.y > sr.top() + sr.height() * 0.35 && self.flick.is_none() {
@@ -1231,6 +1291,22 @@ impl FlunkiApp {
         }
     }
     fn moved(&mut self, id: u64, p: Pos2) {
+        // AR, moving the match: one finger drags it (two pinch and twist, in `ui`)
+        let fingers = self.presses.len();
+        if let Some((_, u)) = self.presses.iter_mut().find(|(i, _)| *i == id) {
+            let from = match *u {
+                PressUse::ArTap(at) if at.distance(p) > 12.0 => Some(at),
+                PressUse::ArDrag(at) => Some(at),
+                _ => None,
+            };
+            if let Some(from) = from {
+                *u = PressUse::ArDrag(p);
+                if let (Some(a), 1) = (self.ar.as_mut(), fingers) {
+                    let r = self.ar_screen;
+                    a.drag(r.width(), r.height(), glam::vec2(from.x - r.left(), from.y - r.top()), glam::vec2(p.x - r.left(), p.y - r.top()));
+                }
+            }
+        }
         let Some((_, u)) = self.presses.iter().find(|(i, _)| *i == id) else { return };
         if !matches!(u, PressUse::Flick) {
             return;
@@ -1278,6 +1354,14 @@ impl FlunkiApp {
         match u {
             PressUse::Drink(t) => self.act_drink(t, false),
             PressUse::Flick => self.release_flick(sr),
+            PressUse::ArDrag(_) => {}
+            PressUse::ArTap(_) => {
+                if self.presses.is_empty() && self.ar.as_mut().map_or(false, |a| a.tap()) {
+                    crate::audio::ui(Cue::Chime);
+                    #[cfg(target_os = "android")]
+                    crate::android::vibrate(20);
+                }
+            }
             PressUse::Other => {}
         }
     }
@@ -1313,7 +1397,13 @@ impl FlunkiApp {
         let sp = -vy / h;
         let mut dist = (sp * 2.0 * self.save.settings.sens).clamp(1.2, 13.0);
         let b = self.aim_ball;
-        let d = vec3(-b.x, 0.0, -b.z).normalize_or(Vec3::NEG_Z);
+        // AR: the way the phone faces (you aim by turning to the bottle); otherwise towards the bottle
+        let face = self.cam.look - self.cam.pos;
+        let d = if self.ar_pov() && vec3(face.x, 0.0, face.z).length() > 0.2 {
+            vec3(face.x, 0.0, face.z).normalize()
+        } else {
+            vec3(-b.x, 0.0, -b.z).normalize_or(Vec3::NEG_Z)
+        };
         let a = vx.atan2(-vy) * 0.5;
         let (rx, rz) = (-d.z, d.x);
         let dirx = d.x * a.cos() + rx * a.sin();
@@ -1458,11 +1548,59 @@ impl FlunkiApp {
     // ---------- cinematic mode ----------
     /// Cinematic mode on or off, in a match.
     pub(crate) fn cine_toggle(&mut self) {
+        // one camera at a time: the cinematic one or the phone's
+        if self.cine.is_none() && self.ar.is_some() {
+            self.ar_toggle(false);
+        }
         if self.cine.take().is_none() {
             self.cine = Some(crate::cine::Cine::new(now_ms() as u32));
         } else {
             self.cam_snap = true;
         }
+    }
+    // ---------- AR ----------
+    /// AR can be turned on: the phone's camera on Android; the made-up one (debug `ar:sim`) anywhere.
+    pub(crate) fn ar_available(&self) -> bool {
+        (cfg!(target_os = "android") || self.ar.is_some()) && !self.spectating()
+    }
+    /// Where you stand in AR, life-size: the spot of your player whose throw it is, or your first.
+    fn ar_home(&self) -> Vec3 {
+        let g = &self.game;
+        let t = self.persp();
+        let tm = &g.teams[t];
+        if g.turn == t && g.my_players[t][tm.idx] {
+            return tm.homes[tm.idx];
+        }
+        tm.homes[(0..3).find(|&i| g.my_players[t][i]).unwrap_or(tm.idx)]
+    }
+    /// AR: you're standing where the thrower would, life-size: you aim from your own eyes, and throw
+    /// where you face.
+    pub(crate) fn ar_pov(&self) -> bool {
+        let Some(a) = self.ar.as_ref().filter(|_| self.cam.vp.is_some()) else { return false };
+        let g = &self.game;
+        let hm = g.teams[g.turn].homes[g.teams[g.turn].idx];
+        a.scale() > 0.6 && vec3(self.cam.pos.x - hm.x, 0.0, self.cam.pos.z - hm.z).length() < 1.2
+    }
+    pub(crate) fn ar_toggle(&mut self, sim: bool) {
+        if let Some(mut a) = self.ar.take() {
+            a.stop();
+            self.cam_snap = true;
+        } else {
+            self.cine = None;
+            self.ar = Some(crate::ar::Ar::start(sim));
+        }
+    }
+    /// AR is showing the match on the floor (placed or being placed), not the game's own camera.
+    pub(crate) fn ar_shown(&self) -> bool {
+        self.ar.as_ref().map_or(false, |a| a.img.is_some())
+    }
+    /// AR: the match is being put down or moved: taps are for that, not throws.
+    pub(crate) fn ar_placing(&self) -> bool {
+        self.ar.as_ref().map_or(false, |a| a.mode != crate::ar::Mode::Placed)
+    }
+    /// AR over the camera's picture (not the arena round you: `Ar::arena`).
+    fn ar_bg(&self) -> bool {
+        self.ar.as_ref().map_or(false, |a| a.img.is_some() && !a.arena)
     }
     /// Cinematic mode is on: only DRINK and the run pads stay on screen, nothing marks up the world. Your own
     /// throw too (the camera is yours then, to aim by, but the screen stays clean: the ball and a flick).
@@ -2700,8 +2838,9 @@ impl FlunkiApp {
             let view = Mat4::look_at_rh(p, p - Vec3::Y, Vec3::Z);
             (Mat4::perspective_rh(2.7, 1.0, 0.05, 14.0) * view, 0.05)
         } else {
-            // the sun (or a ceiling full of lamps): the shadow map follows what the camera looks at
-            let c = vec3(self.cam_look.x, 0.0, self.cam_look.z);
+            // the sun (or a ceiling full of lamps): the shadow map follows what the camera looks at (AR: the
+            // whole match, wherever the phone is)
+            let c = if self.ar_shown() { Vec3::ZERO } else { vec3(self.cam_look.x, 0.0, self.cam_look.z) };
             let view = Mat4::look_at_rh(c + sun * 40.0, c, if sun.y > 0.95 { Vec3::Z } else { Vec3::Y });
             (Mat4::orthographic_rh(-16.0, 16.0, -16.0, 16.0, 1.0, 90.0) * view, 0.0)
         };
@@ -3004,6 +3143,9 @@ impl eframe::App for FlunkiApp {
         if !in_match && self.cine.is_some() {
             self.cine = None;
         }
+        if !in_match && self.ar.is_some() {
+            self.ar_toggle(false);
+        }
         let spect = in_match && self.spectating();
         let mut direct = None;
         if spect {
@@ -3118,7 +3260,33 @@ impl eframe::App for FlunkiApp {
             self.cam_look = self.cam_look.lerp(tl, k);
         }
         let portrait = h > w;
-        self.cam = Cam { pos: self.cam_pos, look: self.cam_look, fov: fov.unwrap_or(if portrait { 66.0f32 } else { 50.0 }).to_radians(), aspect: w / h };
+        self.cam = Cam { pos: self.cam_pos, look: self.cam_look, fov: fov.unwrap_or(if portrait { 66.0f32 } else { 50.0 }).to_radians(), aspect: w / h, vp: None };
+        // AR: the phone is the camera, you on your player's spot
+        let game_cam = self.cam;
+        let home = self.ar_home();
+        self.ar_screen = full;
+        // whose throw is coming, if it's one of yours: in AR life-size, that's the one you are
+        let my_thrower = {
+            let (g, t) = (&self.game, self.persp());
+            let i = g.teams[t].idx;
+            (g.turn == t && g.my_players[t][i] && !matches!(g.state, State::Flight)).then(|| g.teams[t].homes[i])
+        };
+        if let Some(a) = self.ar.as_mut() {
+            a.tick(dt, home);
+            a.follow_thrower(my_thrower, dt);
+            // moving it: two fingers size and turn it
+            if a.mode == crate::ar::Mode::Edit {
+                if let Some(m) = ctx.input(|i| i.multi_touch()) {
+                    a.pinch(m.zoom_delta, m.rotation_delta);
+                }
+            }
+            if let Some((vp, pos, look)) = a.camera(w, h) {
+                self.cam = Cam { pos, look, vp: Some(vp), ..self.cam };
+            }
+        }
+        let ar_on = self.ar_shown();
+        // the camera's picture behind only the match; in the arena view everything is drawn as usual
+        let ar_bg = self.ar_bg();
         // what you hear is where the camera is, in the place on screen
         let level = match self.screen {
             Screen::Playing => 1.0,
@@ -3130,7 +3298,7 @@ impl eframe::App for FlunkiApp {
         self.audio.tick(dt, (self.cam_pos, self.cam_look), shown, level, &self.game);
 
         // the ball follows your finger while you aim
-        let aiming = self.game.local_aiming() && self.screen == Screen::Playing;
+        let aiming = self.game.local_aiming() && self.screen == Screen::Playing && !self.ar_placing();
         if !self.game.local_aiming() {
             self.aim_t = -1.0;
         }
@@ -3140,8 +3308,17 @@ impl eframe::App for FlunkiApp {
             let target = self.flick.as_ref().map_or(rest, |f| f.cur);
             // from where the camera is going, not where it is on its way: a quick flick while it
             // still glides over from the last view would throw from the wrong spot (or be turned down)
-            let at = Cam { pos: tp, look: tl, ..self.cam };
-            let world = at.screen_to_world((target.x - full.left()) / w, (target.y - full.top()) / h, 1.5);
+            // AR: from your own eyes, as far ahead as a hand holds a ball, and only from your own spot
+            let pov = self.ar_pov();
+            let at = if pov { self.cam } else { Cam { pos: tp, look: tl, ..game_cam } };
+            let mut world = at.screen_to_world((target.x - full.left()) / w, (target.y - full.top()) / h, if pov { 0.8 } else { 1.5 });
+            if pov {
+                let (t, i) = (self.game.turn, self.game.teams[self.game.turn].idx);
+                let hm = self.game.teams[t].homes[i];
+                let off = vec3(world.x - hm.x, 0.0, world.z - hm.z);
+                let off = off.clamp_length_max(0.9);
+                world = vec3(hm.x + off.x, world.y.clamp(0.4, 2.2), hm.z + off.z);
+            }
             // just taken up (the kick-off over, or a new turn): from the thrower's hand, while the camera comes in
             if self.aim_t < 0.0 {
                 let g = &self.game;
@@ -3187,11 +3364,14 @@ impl eframe::App for FlunkiApp {
         let mut list = self.frame_data.take().and_then(|f| Arc::try_unwrap(f).ok()).map_or_else(DrawList::default, |f| f.list);
         list.clear();
         let building = matches!(shown, ArenaKey::Hub | ArenaKey::Gym);
-        if let Some(env) = self.envs.get(shown.env_id()) {
+        // AR: only the match itself, on your floor
+        if let (false, Some(env)) = (ar_bg, self.envs.get(shown.env_id())) {
             env.draw(&mut list, self.cam.pos);
         }
-        arenas::dynamic(&mut list, shown, self.game.clock, self.cam.pos);
-        if building {
+        if !ar_bg {
+            arenas::dynamic(&mut list, shown, self.game.clock, self.cam.pos);
+        }
+        if building && !ar_bg {
             arenas::chalk_records(&mut list, &self.save.train_pb);
         }
         if shown == ArenaKey::Hub {
@@ -3227,17 +3407,38 @@ impl eframe::App for FlunkiApp {
                 curve_spin: self.flick.as_ref().map_or(0.0, |f| f.spin),
                 ring_r: aiming.then_some(self.ring_r),
                 // only once the camera's at their eyes: on its way in you see them stand there
-                hide_thrower: aiming && self.cam_pos.distance(tp) < 0.6,
+                hide_thrower: aiming && self.cam_pos.distance(tp) < 0.6 && !ar_on,
                 trail: self.save.settings.trail && !self.cine_clean(),
                 clean: self.cine_clean(),
             };
             let out = scene::build(&mut list, &self.model, &self.game, &self.cam, &opts);
+            if ar_bg {
+                scene::ar_ground(&mut list);
+            }
             self.dust.frame(&self.game, shown, dt, self.cam.pos, &mut list);
             self.ref_mouth = out.ref_mouth;
             self.ref_tip = out.ref_tip;
             self.heads = out.heads;
         }
-        let lk = self.scene_look(shown);
+        let mut lk = self.scene_look(shown);
+        // AR: a day's light with the room's brightness and colour; no haze, nothing behind the match
+        if let (true, Some(a)) = (ar_bg, self.ar.as_ref()) {
+            lk = arenas::look(ArenaKey::Vondel);
+            let k = a.tint * a.light;
+            lk.sun_col = (Vec3::from(lk.sun_col) * k).to_array();
+            for c in [&mut lk.sky_top, &mut lk.sky_hor, &mut lk.ground] {
+                *c = (Vec3::from(*c) * a.tint).to_array();
+            }
+            lk.ambient *= a.light;
+            lk.fog = [0.0; 4];
+            lk.grade[3] = 0.0;
+            lk.clear = [0.0; 3];
+            lk.lens = 0.0;
+            // nothing to see yet: only the camera's picture
+            if a.camera(w, h).is_none() {
+                list.clear();
+            }
+        }
         if !self.hide_meshes.is_empty() {
             let hide = self.hide_meshes.clone();
             list.opaque.retain(|(m, _)| !hide.contains(&(*m as u8)));
@@ -3289,9 +3490,9 @@ impl eframe::App for FlunkiApp {
         }
         // the park's lawn grows blades; a phone that's struggling gets fewer of them first
         let q = self.save.settings.quality();
-        let grass = if shown.env_id() != ArenaKey::Vondel.id() || self.hide_meshes.contains(&15) { 0.0 } else { q.grass.min(if self.render_scale < 0.72 { 0.6 } else { 1.0 }) };
+        let grass = if ar_bg || shown.env_id() != ArenaKey::Vondel.id() || self.hide_meshes.contains(&15) { 0.0 } else { q.grass.min(if self.render_scale < 0.72 { 0.6 } else { 1.0 }) };
         let t_scene = now_ms();
-        let fd = Arc::new(FrameData { globals: self.globals(lk), list, clear: lk.clear, scale: self.render_scale, grass, leaves_far: q.leaves_far, shadows: q.shadows, bloom: q.bloom, lens: lk.lens, capture: self.menu_capture || self.sweep_capture, wipe: self.seam(w, h) });
+        let fd = Arc::new(FrameData { globals: self.globals(lk), list, clear: lk.clear, scale: self.render_scale, grass, leaves_far: q.leaves_far, shadows: q.shadows, bloom: q.bloom, lens: lk.lens, capture: (self.menu_capture || self.sweep_capture) && !ar_on, wipe: if ar_on { None } else { self.seam(w, h) }, ar: if ar_bg { self.ar.as_ref().and_then(|a| a.background(w, h)) } else { None } });
         self.frame_data = Some(fd.clone());
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(full, SceneCallback(fd)));
         let painter = ui.painter().clone();
@@ -3423,6 +3624,45 @@ impl FlunkiApp {
                 "hot" => self.start(Mode::Hot),
                 "menu" => self.go_home(View::Menu),
                 "cine" => self.cine_toggle(),
+                // AR: the phone's camera (`ar`), the made-up one (`ar:sim`), off, or put the match down
+                "ar" => match arg {
+                    "off" => {
+                        if self.ar.is_some() {
+                            self.ar_toggle(false);
+                        }
+                    }
+                    "place" => {
+                        if let Some(a) = self.ar.as_mut() {
+                            a.tap();
+                        }
+                    }
+                    "move" => {
+                        if let Some(a) = self.ar.as_mut() {
+                            a.edit();
+                        }
+                    }
+                    "stand" => {
+                        if let Some(a) = self.ar.as_mut() {
+                            a.stand();
+                        }
+                    }
+                    "arena" => {
+                        if let Some(a) = self.ar.as_mut() {
+                            a.arena = !a.arena;
+                        }
+                    }
+                    // pinch it (×size), as two fingers would
+                    a if a.starts_with("size") => {
+                        if let (Some(ar), Ok(z)) = (self.ar.as_mut(), a[4..].parse::<f32>()) {
+                            ar.pinch(z, 0.0);
+                        }
+                    }
+                    _ => {
+                        if self.ar.is_none() {
+                            self.ar_toggle(arg == "sim");
+                        }
+                    }
+                },
                 "reward" => {
                     let r = match arg {
                         "lose" => Reward::Coins { n: -50, total: self.save.coins },

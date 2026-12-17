@@ -1054,6 +1054,12 @@ fn m_leaf(i: VOut) -> vec4<f32> {
 @fragment
 fn fs_main(i: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
   let kind = i32(i.params.x + 0.5);
+  if (kind == 23) {
+    // AR: the real floor, seen only where something's shadow falls on it (out to where the shadow map reaches)
+    let sh = shadow_at(i.wpos, vec3<f32>(0.0, 1.0, 0.0));
+    let edge = 1.0 - smoothstep(10.0, 15.0, length(i.wpos.xz));
+    return vec4<f32>(0.0, 0.0, 0.0, (1.0 - sh) * i.color.a * edge);
+  }
   var n = normalize(i.nrm);
   var col = i.color.rgb;
   var a = i.color.a;

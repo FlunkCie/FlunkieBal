@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL: u32 = 18;
 /// This build of the game. Bumped with every release (the APK's versionCode is read from here, see
 /// `android/app/build.gradle`); the server says which is the latest (`Latest`), so an old app can tell.
-pub const APP_BUILD: u32 = 42;
+pub const APP_BUILD: u32 = 44;
 /// Where the newest APK is.
 pub const APK_URL: &str = "https://flunkcie.nl/downloads/flunkiebal.apk";
 /// An invite link is this and the room's code: the web game joins it, and on Android it opens the app
@@ -197,7 +197,7 @@ pub enum ToServer {
 #[serde(tag = "k", rename_all = "lowercase")]
 pub enum Input {
     Throw { o: [f32; 3], yaw: f32, dist: f32, curve: f32, ring: u8 },
-    /// `at` is the tap's time on the player's device, so network hiccups don't look like an autoclicker.
+    /// `at`: the tap's time on the player's device (no longer used: it was for the autoclicker check).
     Drink { hold: bool, at: f64 },
     Pad { foot: u8, at: f64 },
     Sneak,

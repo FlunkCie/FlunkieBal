@@ -81,6 +81,7 @@ pub enum Foul {
     Spill,
     Stop,
     False,
+    /// no longer called (taps aren't judged for an autoclicker any more); kept so older games' fouls still read
     Auto,
     Can,
 }
@@ -213,8 +214,8 @@ pub enum Foot {
 #[derive(Clone, Default)]
 pub struct RunCtl {
     pub last: Option<Foot>,
+    /// no longer set (it was the autoclicker block); kept, as snapshots still carry it
     pub lock: f32,
-    times: Vec<f64>,
     false_for: i64,
     false_t: f32,
     pub caught_for: i64,
@@ -651,8 +652,6 @@ pub struct Game {
     pub pred: crate::proto::Pred,
     /// online: extra time to let go after STOP, because the player hears it late (their connection)
     pub stop_grace: [f32; 2],
-    /// online: when the tap being handled really happened (ms); arrival times say little about rhythm
-    pub tap_ms: Option<f64>,
     pub net_theta: f32,
     pub net_look: f32,
     /// the match is paused for this person, going on after this many seconds anyway
@@ -741,7 +740,6 @@ impl Game {
             mirror: false,
             pred: Default::default(),
             stop_grace: [0.0; 2],
-            tap_ms: None,
             net_theta: 0.0,
             net_look: 0.0,
             net_pause: None,
@@ -2272,13 +2270,11 @@ impl Game {
     // ---------- local controls ----------
     /// `who` (one person's players on team `t`) press DRINK. Only players who still have beer drink.
     pub fn drink_press(&mut self, t: usize, who: Who) {
-        let Some(k) = self.teams[t].lead(who) else { return };
-        let can = self.can_drink(t);
-        if !can && !(0..3).any(|i| who[i] && self.teams[t].dc[i].stop_show > 0.0) {
+        if self.teams[t].lead(who).is_none() {
             return;
         }
-        if self.bot_tap(t, k) {
-            self.judge(t, Foul::Auto);
+        let can = self.can_drink(t);
+        if !can && !(0..3).any(|i| who[i] && self.teams[t].dc[i].stop_show > 0.0) {
             return;
         }
         if !can {
@@ -2300,33 +2296,6 @@ impl Game {
                 self.teams[t].dc[i].hold = false;
             }
         }
-    }
-    /// Taps too fast or too even for a thumb. Kept per person (their first player's pads).
-    fn bot_tap(&mut self, t: usize, k: usize) -> bool {
-        let ts = self.tap_ms.unwrap_or(self.clock as f64 * 1000.0);
-        let a = &mut self.teams[t].rc[k].times;
-        a.push(ts);
-        if a.len() > 16 {
-            a.remove(0);
-        }
-        let n = a.len();
-        if n < 10 {
-            return false;
-        }
-        let bot = {
-            if 8000.0 / (a[n - 1] - a[n - 9]).max(1.0) > 18.0 {
-                true
-            } else {
-                let iv: Vec<f64> = (1..n).map(|i| a[i] - a[i - 1]).collect();
-                let m = iv.iter().sum::<f64>() / iv.len() as f64;
-                let sd = (iv.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / iv.len() as f64).sqrt();
-                m < 160.0 && sd < 3.5
-            }
-        };
-        if bot {
-            a.clear();
-        }
-        bot
     }
     /// Who runs: the team, the first runner and the second, if anyone.
     pub fn runners(&self) -> Option<(usize, usize, Option<usize>)> {
@@ -2359,14 +2328,6 @@ impl Game {
             }
         };
         mine(self, &mut |r| r.down[foot as usize] = 0.08);
-        if self.teams[t].rc[k].lock > 0.0 {
-            return;
-        }
-        if self.bot_tap(t, k) {
-            mine(self, &mut |r| r.lock = 2.5);
-            self.judge(t, Foul::Auto);
-            return;
-        }
         if self.false_start_window(t) {
             for i in 0..3 {
                 if who[i] && self.teams[t].rc[i].last != Some(foot) {

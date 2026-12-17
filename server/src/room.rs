@@ -59,8 +59,6 @@ pub struct Seat {
     chats: Vec<Instant>,
     /// was here when the current match started (who joins afterwards waits for the next)
     in_match: bool,
-    /// device clock → server clock, for tap times
-    tap_off: Option<f64>,
     pause_used: f32,
     /// has been told to everyone as gone
     away_told: bool,
@@ -271,7 +269,7 @@ impl Room {
         } else {
             0
         };
-        self.seats.push(Seat { m: Member { id, name, team: t, look, wear, beer, ball, squad: 0, away: false }, token, conn: Some(conn), last_heard: Instant::now(), gone_at: None, rtt: 0.0, ack: 0, hold: false, account: None, throws: 0, hits: 0, emoted: None, aimed: None, chats: Vec::new(), in_match: false, tap_off: None, pause_used: 0.0, away_told: false, slow_told: false, desyncs: 0, desync_run: 0, rejected: 0, late_snaps: 0, rtt_max: 0.0, rating: 0.0 });
+        self.seats.push(Seat { m: Member { id, name, team: t, look, wear, beer, ball, squad: 0, away: false }, token, conn: Some(conn), last_heard: Instant::now(), gone_at: None, rtt: 0.0, ack: 0, hold: false, account: None, throws: 0, hits: 0, emoted: None, aimed: None, chats: Vec::new(), in_match: false, pause_used: 0.0, away_told: false, slow_told: false, desyncs: 0, desync_run: 0, rejected: 0, late_snaps: 0, rtt_max: 0.0, rating: 0.0 });
         if self.tourney_size > 0 && t < SPECTATOR {
             let count = |sq: u8| self.seats.iter().filter(|s| s.m.team < SPECTATOR && s.m.squad == sq && s.m.id != id).count();
             let free = (0..TOURNEY_SQUADS as u8).find(|q| count(*q) == 0).or_else(|| (0..TOURNEY_SQUADS as u8).find(|q| count(*q) < TEAM_MAX));
@@ -349,7 +347,6 @@ impl Room {
         let gone = s.gone_at.take().map_or(0.0, |t| t.elapsed().as_secs_f32());
         s.conn = Some(conn);
         s.last_heard = Instant::now();
-        s.tap_off = None;
         let was_away = s.away_told;
         let name = s.m.name.clone();
         info!("room={code} player={id} ({name}) reconnected after {gone:.1}s");
@@ -760,14 +757,6 @@ impl Room {
         self.others(id, &FromServer::Aim { p, from: id });
     }
     /// A device's tap time on the server's clock (in ms).
-    fn tap_time(&mut self, id: u32, at: f64) -> Option<f64> {
-        let now = self.started.elapsed().as_secs_f64() * 1000.0;
-        let s = self.seat(id)?;
-        // the smallest difference seen is the one with the least network in it
-        let off = s.tap_off.map_or(now - at, |o: f64| o.min(now - at));
-        s.tap_off = Some(off);
-        Some((at + off).min(now))
-    }
     pub fn input(&mut self, id: u32, n: u32, i: Input) {
         let Some(seat) = self.seat(id) else { return };
         if n <= seat.ack {
@@ -812,7 +801,7 @@ impl Room {
                 self.game.launch(t, ThrowSpec { origin: Vec3::from_array(o), yaw, dist: dist.clamp(1.2, 13.0), curve: curve.clamp(-1.0, 1.0), ring: ring.min(3) });
                 self.aim_t = 0.0;
             }
-            Input::Drink { hold, at } => {
+            Input::Drink { hold, .. } => {
                 if let Some(s) = self.seat(id) {
                     s.hold = hold;
                 }
@@ -820,20 +809,16 @@ impl Room {
                     if paused {
                         return;
                     }
-                    self.game.tap_ms = self.tap_time(id, at);
                     self.game.drink_press(team, who);
-                    self.game.tap_ms = None;
                 } else {
                     self.game.drink_release(team, who);
                 }
             }
-            Input::Pad { foot, at } => {
+            Input::Pad { foot, .. } => {
                 if paused {
                     return;
                 }
-                self.game.tap_ms = self.tap_time(id, at);
                 self.game.pad_press(team, who, if foot == 0 { Foot::L } else { Foot::R });
-                self.game.tap_ms = None;
             }
             Input::Sneak => {
                 if !paused {

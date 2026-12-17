@@ -47,5 +47,11 @@ pub const SHOP: &str = "\u{e470}";
 pub const SHARE: &str = "\u{e408}";
 pub const TRAINING: &str = "\u{e0b6}";
 pub const WAVE: &str = "\u{e580}";
+/// AR on and off (Phosphor's cube-focus)
+pub const AR: &str = "\u{ed0a}";
+/// AR: pick the match up to put it somewhere else (arrows-out-cardinal)
+pub const MOVE: &str = "\u{e0a4}";
+/// AR: the arena round you instead of the camera's picture (tree)
+pub const TREE: &str = "\u{e6da}";
 /// Every icon, for drawing them all once up front (see `ui::warm_fonts`).
-pub const ALL: &[&str] = &[ARROW_LEFT, ARROW_RIGHT, BACK, BEER, BOW, BUZZBALL, BUG, CARET_RIGHT, CLOSE, VIDEO, DOWNLOAD, CHAT, CHECK, CIGARETTE, CLAP, COIN, COINS, COPY, CROWN, FIRE, SIGN_IN, SIGN_OUT, SHUFFLE, STAR, TARGET, TROPHY, TSHIRT, USER, DANCE, EMOTE, FACEPALM, FLEX, FRIENDS, GEAR, HOUSE, LAUGH, LOCK, LOCK_OPEN, MEDAL, MUTE, SOUND, STATS, SHOP, SHARE, TRAINING, WAVE];
+pub const ALL: &[&str] = &[ARROW_LEFT, ARROW_RIGHT, BACK, BEER, BOW, BUZZBALL, BUG, CARET_RIGHT, CLOSE, VIDEO, DOWNLOAD, CHAT, CHECK, CIGARETTE, CLAP, COIN, COINS, COPY, CROWN, FIRE, SIGN_IN, SIGN_OUT, SHUFFLE, STAR, TARGET, TROPHY, TSHIRT, USER, DANCE, EMOTE, FACEPALM, FLEX, FRIENDS, GEAR, HOUSE, LAUGH, LOCK, LOCK_OPEN, MEDAL, MUTE, SOUND, STATS, SHOP, SHARE, TRAINING, WAVE, AR, MOVE, TREE, CAMERA];

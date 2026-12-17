@@ -319,3 +319,57 @@ pub fn update_state() -> String {
     .flatten()
     .unwrap_or_default()
 }
+
+// ---------- AR (`ar`): the back camera and the phone's rotation, `MainActivity`'s `ArCam` ----------
+/// Open the camera (asking for the permission first, if it has to).
+pub fn ar_start() {
+    with(|env, a| {
+        env.call_method(a, "arStart", "()V", &[])?;
+        Ok(())
+    });
+}
+pub fn ar_stop() {
+    with(|env, a| {
+        env.call_method(a, "arStop", "()V", &[])?;
+        Ok(())
+    });
+}
+/// "off", "asking", "denied", "nocam", "starting", "on" or "error". (Asked every frame: in a local frame of
+/// its own, so its references don't pile up on this thread.)
+pub fn ar_state() -> String {
+    with(|env, a| {
+        env.with_local_frame(4, |env| {
+            let o = env.call_method(a, "arState", "()Ljava/lang/String;", &[])?.l()?;
+            text(env, o)
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+/// The newest camera frame since the last call (header and I420, `ar::parse_frame`).
+pub fn ar_frame() -> Option<Vec<u8>> {
+    with(|env, a| {
+        env.with_local_frame(4, |env| {
+            let o = env.call_method(a, "arFrame", "()[B", &[])?.l()?;
+            if o.is_null() {
+                return Ok(None);
+            }
+            let arr = jni::objects::JByteArray::from(o);
+            Ok(Some(env.convert_byte_array(&arr)?))
+        })
+    })
+    .flatten()
+}
+/// Pin the match in ARCore's world (metres; turned `yaw` about up), so it stays put as ARCore learns the room.
+pub fn ar_anchor(p: glam::Vec3, yaw: f32) {
+    with(|env, a| {
+        env.call_method(a, "arAnchor", "(FFFF)V", &[JValue::Float(p.x), JValue::Float(p.y), JValue::Float(p.z), JValue::Float(yaw)])?;
+        Ok(())
+    });
+}
+pub fn ar_unanchor() {
+    with(|env, a| {
+        env.call_method(a, "arUnanchor", "()V", &[])?;
+        Ok(())
+    });
+}

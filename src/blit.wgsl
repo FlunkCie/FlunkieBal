@@ -4,6 +4,9 @@ struct Cfg {
   a: vec4<f32>, // encode to sRGB here?, scene is HDR?, bloom strength, lens (flare ghosts, colour fringes)
   b: vec4<f32>, // exposure, contrast, saturation, warmth
   c: vec4<f32>, // aspect ratio, a transition on?, its seam (across, at mid-height), its lean
+  // AR: the camera picture's uv from the screen's: u = dot(d.xy, uv) + d.z, v = dot(e.xy, uv) + e.z; d.w AR on
+  d: vec4<f32>,
+  e: vec4<f32>,
 };
 @group(0) @binding(0) var blit_tex: texture_2d<f32>;
 @group(0) @binding(1) var blit_smp: sampler;
@@ -11,6 +14,10 @@ struct Cfg {
 @group(0) @binding(3) var bloom_tex: texture_2d<f32>;
 /// the picture kept for a transition: what shows right of the seam while it sweeps across
 @group(0) @binding(4) var prev_tex: texture_2d<f32>;
+/// AR: the camera's picture, Y, U and V
+@group(0) @binding(5) var cam_y: texture_2d<f32>;
+@group(0) @binding(6) var cam_u: texture_2d<f32>;
+@group(0) @binding(7) var cam_v: texture_2d<f32>;
 
 @vertex
 fn vs_blit(@builtin(vertex_index) vi: u32) -> BOut {
@@ -69,7 +76,19 @@ fn fs_blit(i: BOut) -> @location(0) vec4<f32> {
   }
   // a lens darkens its corners
   let r = length(i.uv - vec2<f32>(0.5));
-  c = c * (1.0 - 0.28 * smoothstep(0.38, 0.8, r));
+  if (cfg.d.w > 0.5) {
+    // AR: the camera's picture wherever the scene leaves it showing (its alpha), as the camera saw it
+    let cuv = vec2<f32>(dot(cfg.d.xy, i.uv) + cfg.d.z, dot(cfg.e.xy, i.uv) + cfg.e.z);
+    let y = textureSampleLevel(cam_y, blit_smp, cuv, 0.0).r;
+    let u = textureSampleLevel(cam_u, blit_smp, cuv, 0.0).r - 0.5;
+    let v = textureSampleLevel(cam_v, blit_smp, cuv, 0.0).r - 0.5;
+    let rgb = clamp(vec3<f32>(y + 1.402 * v, y - 0.344 * u - 0.714 * v, y + 1.772 * u), vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin = select(pow((rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), rgb / 12.92, rgb <= vec3<f32>(0.04045));
+    let show = textureSampleLevel(blit_tex, blit_smp, i.uv, 0.0).a;
+    c = c + lin * clamp(show, 0.0, 1.0);
+  } else {
+    c = c * (1.0 - 0.28 * smoothstep(0.38, 0.8, r));
+  }
   if (cfg.a.x > 0.5) { c = to_srgb(c); }
   // a little noise: no bands in the sky and the haze
   let n = fract(sin(dot(i.clip.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);

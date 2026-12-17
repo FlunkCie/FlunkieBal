@@ -103,12 +103,87 @@ public class MainActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         looking = true;
+        if ("install".equals(arGate)) {
+            arInstalled();
+        } else if (arCore != null) {
+            arCore.resume();
+        }
     }
 
     @Override
     protected void onPause() {
         looking = false;
+        if (arCore != null) arCore.pause();
         super.onPause();
+    }
+
+    // ---------- AR (src/ar.rs): ARCore, see ArCore ----------
+    private static final String CAMERA = "android.permission.CAMERA";
+    private static final int ASK_CAMERA = 2;
+    private ArCore arCore;
+    /** "asking" (the camera permission), "denied", "install" (ARCore being installed), "unsupported", or null: ArCore's own state */
+    private volatile String arGate = null;
+    private boolean arInstallAsked = false;
+
+    public void arStart() {
+        ui.post(() -> {
+            if (arCore == null) arCore = new ArCore(this);
+            if (checkSelfPermission(CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                arGate = "asking";
+                requestPermissions(new String[] { CAMERA }, ASK_CAMERA);
+                return;
+            }
+            arInstalled();
+        });
+    }
+
+    /** ARCore there and up to date (Google Play Services for AR): start; otherwise have the Play Store get it. */
+    private void arInstalled() {
+        try {
+            com.google.ar.core.ArCoreApk.InstallStatus st = com.google.ar.core.ArCoreApk.getInstance().requestInstall(this, !arInstallAsked);
+            arInstallAsked = true;
+            if (st == com.google.ar.core.ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
+                // the Play Store comes up; back in onResume
+                arGate = "install";
+                return;
+            }
+            arGate = null;
+            arCore.start();
+        } catch (com.google.ar.core.exceptions.UnavailableUserDeclinedInstallationException e) {
+            arGate = "unsupported";
+        } catch (Exception e) {
+            Log.w(TAG, "ar: install", e);
+            arGate = "unsupported";
+        }
+    }
+
+    public void arStop() {
+        ui.post(() -> {
+            arGate = null;
+            if (arCore != null) arCore.stop();
+        });
+    }
+
+    /** "off", "asking", "denied", "install", "unsupported", "starting", "on", "error" */
+    public String arState() {
+        String g = arGate;
+        if (g != null) return g;
+        return arCore == null ? "off" : arCore.state;
+    }
+
+    /** The newest camera frame since the last call (header and I420, see ArCore), or null. */
+    public byte[] arFrame() {
+        ArCore c = arCore;
+        return c == null ? null : c.take();
+    }
+
+    /** Pin the match in ARCore's world (metres), or let it go. */
+    public void arAnchor(float x, float y, float z, float yaw) {
+        if (arCore != null) arCore.anchor(x, y, z, yaw);
+    }
+
+    public void arUnanchor() {
+        if (arCore != null) arCore.unanchor();
     }
 
     // ---------- notifications ----------
@@ -160,6 +235,15 @@ public class MainActivity extends NativeActivity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
         super.onRequestPermissionsResult(code, perms, res);
+        if (code == ASK_CAMERA) {
+            if (!"asking".equals(arGate)) return;
+            if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) {
+                arInstalled();
+            } else {
+                arGate = res.length > 0 ? "denied" : null;
+            }
+            return;
+        }
         // an empty answer: the dialog was interrupted, not answered; it may come again
         if (res.length > 0) Notes.prefs(this).edit().putBoolean("asked", true).apply();
         Log.i(TAG, "notifications: " + notifyState());

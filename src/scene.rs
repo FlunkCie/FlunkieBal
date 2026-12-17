@@ -757,14 +757,20 @@ pub fn build_env() -> DrawList {
 }
 
 // ---------- camera ----------
+#[derive(Clone, Copy)]
 pub struct Cam {
     pub pos: Vec3,
     pub look: Vec3,
     pub fov: f32,
     pub aspect: f32,
+    /// AR: the phone's own camera (`ar::Ar::camera`), which rolls and has the lens's own centre
+    pub vp: Option<Mat4>,
 }
 impl Cam {
     pub fn view_proj(&self) -> Mat4 {
+        if let Some(vp) = self.vp {
+            return vp;
+        }
         Mat4::perspective_infinite_reverse_rh(self.fov, self.aspect, 0.05) * Mat4::look_at_rh(self.pos, self.look, Vec3::Y)
     }
     /// The point `depth` metres from the camera under screen position (x, y) in 0..1.
@@ -779,6 +785,15 @@ impl Cam {
             return None;
         }
         Some((c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5))
+    }
+}
+
+/// AR: what the match stands on is your own floor: invisible but for the shadows that fall on it, and the
+/// throwing lines chalked on it.
+pub fn ar_ground(dl: &mut DrawList) {
+    dl.blend.push((Mesh::Plane, crate::gfx::inst(t(0.0, 0.002, 0.0) * s(32.0, 1.0, 32.0), [0.0, 0.0, 0.0, 0.62], [kind::CATCHER, 0.0, 0.0, 0.0])));
+    for z in [-game::LINE, game::LINE] {
+        dl.push(Mesh::Plane, t(0.0, 0.006, z) * s(4.6, 1.0, 0.07), [0.92, 0.92, 0.88, 1.0], [kind::LIT, 0.0, 0.0, 0.0]);
     }
 }
 
@@ -1253,7 +1268,7 @@ mod perf_tests {
         let mut g = Game::new(7);
         g.start_match(game::Mode::Demo, 1);
         let looks = [[player_look([0.9, 0.7, 0.1], 0, 3), player_look([0.9, 0.7, 0.1], 1, 3), player_look([0.9, 0.7, 0.1], 2, 3)], [player_look([0.2, 0.6, 0.9], 0, 3), player_look([0.2, 0.6, 0.9], 1, 3), player_look([0.2, 0.6, 0.9], 2, 3)]];
-        let cam = Cam { pos: vec3(0.0, 3.0, 8.0), look: Vec3::ZERO, fov: 1.0, aspect: 0.5 };
+        let cam = Cam { pos: vec3(0.0, 3.0, 8.0), look: Vec3::ZERO, fov: 1.0, aspect: 0.5, vp: None };
         let mut worst: Vec<(f64, usize, String)> = Vec::new();
         let mut hits = Vec::new();
         let (mut mouth, mut tip) = (Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.0, 0.0));

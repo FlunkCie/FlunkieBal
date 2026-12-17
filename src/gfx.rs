@@ -106,6 +106,8 @@ pub mod kind {
     pub const PUFF: f32 = 21.0;
     /// a piece of one of the ball's speed streaks (`m_trail`, `scene::ball_fx`): add list, a `Quad` whose matrix holds its four corners
     pub const TRAIL: f32 = 22.0;
+    /// AR: the real floor under the match, invisible but for the shadows on it (blend list, a `Plane`)
+    pub const CATCHER: f32 = 23.0;
 }
 
 /// An RGBA picture at half the size (a box filter, in sRGB: close enough for mipmaps).
@@ -175,6 +177,14 @@ pub fn inst(m: Mat4, color: [f32; 4], params: [f32; 4]) -> Inst {
     Inst { m: m.to_cols_array_2d(), color, params }
 }
 
+/// AR: the camera's picture, drawn behind the match (`ar`): how the screen's uv maps onto the picture's,
+/// `[ax, ay, a0, _, bx, by, b0, _]`.
+#[derive(Clone)]
+pub struct ArBg {
+    pub img: Arc<crate::ar::CamImage>,
+    pub map: [f32; 8],
+}
+
 pub struct FrameData {
     pub globals: Globals,
     pub list: DrawList,
@@ -195,6 +205,8 @@ pub struct FrameData {
     /// a transition from the kept picture to this one, across a slanted seam: where the seam is at
     /// mid-height (0…1 across), and how far it leans (across, over the height); left of it is new
     pub wipe: Option<(f32, f32)>,
+    /// AR: the camera's picture behind the match, where nothing of it covers the screen (clear to black)
+    pub ar: Option<ArBg>,
 }
 
 // ---------- meshes ----------
@@ -531,6 +543,16 @@ fn build_meshes() -> MeshBuf {
 // ---------- GPU state ----------
 const MSAA_WANTED: u32 = 4;
 const SHADOW: u32 = 2048;
+/// What the scene's alpha holds is how much of what's behind it still shows (AR: the camera's picture;
+/// cleared to 1): everything opaque sets it to 0, blended things take their share off it, added light leaves it.
+const SOLID: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent::REPLACE,
+    alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add },
+};
+const BLENDED: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendState::ALPHA_BLENDING.color,
+    alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+};
 const COLOR_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// What the scene is really rendered into, where the device can: light brighter than white survives.
 const HDR_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -591,6 +613,24 @@ pub struct Gfx {
     p_grass: wgpu::RenderPipeline,
     grass_ibuf: wgpu::Buffer,
     timer: Option<GpuTimer>,
+    /// AR: the camera's picture, its Y, U and V planes
+    cam: CamTex,
+    /// new camera textures: the blit's bind group has to be made again
+    cam_stale: bool,
+}
+struct CamTex {
+    size: [u32; 2],
+    id: u64,
+    texs: [wgpu::Texture; 3],
+    views: [wgpu::TextureView; 3],
+}
+impl CamTex {
+    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
+        let mk = |w: u32, h: u32| device.create_texture(&wgpu::TextureDescriptor { label: Some("camera"), size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let texs = [mk(size[0], size[1]), mk(size[0] / 2, size[1] / 2), mk(size[0] / 2, size[1] / 2)];
+        let views = [0, 1, 2].map(|i| texs[i].create_view(&Default::default()));
+        CamTex { size, id: u64::MAX, texs, views }
+    }
 }
 /// GPU time of the shadow and scene passes, where the device has timestamps (`FLUNKI_GPU_TIME` on the desktop).
 struct GpuTimer {
@@ -757,7 +797,7 @@ impl Gfx {
                 primitive: prim,
                 depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FMT, depth_write_enabled: Some(write), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
                 multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
-                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: Some(blend.unwrap_or(SOLID)), write_mask: wgpu::ColorWrites::ALL })] }),
                 multiview_mask: None,
                 cache: None,
             })
@@ -797,19 +837,19 @@ impl Gfx {
             primitive: prim,
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FMT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_regolith"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_regolith"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: Some(SOLID), write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None,
             cache: None,
         });
         let [a, b, c, d] = ["fs_lit", "fs_lawn", "fs_sky", "fs_leaf"].map(|fs| mk(fs, None, true, fs));
         let p_mat = [a, b, c, d, p_regolith];
-        let p_blend = mk("blend", Some(wgpu::BlendState::ALPHA_BLENDING), false, "fs_main");
+        let p_blend = mk("blend", Some(BLENDED), false, "fs_main");
         let additive = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         };
         let p_add = mk("add", Some(additive), false, "fs_main");
-        let p_fx = [mk("fx blend", Some(wgpu::BlendState::ALPHA_BLENDING), false, "fs_fx"), mk("fx add", Some(additive), false, "fs_fx")];
+        let p_fx = [mk("fx blend", Some(BLENDED), false, "fs_fx"), mk("fx add", Some(additive), false, "fs_fx")];
         let p_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
             layout: Some(&shadow_pl),
@@ -834,7 +874,7 @@ impl Gfx {
             primitive: prim,
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FMT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_grass"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_grass"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: Some(SOLID), write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None,
             cache: None,
         });
@@ -902,7 +942,7 @@ impl Gfx {
             primitive: prim,
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FMT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_person"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_person"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: Some(SOLID), write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None,
             cache: None,
         });
@@ -974,7 +1014,7 @@ impl Gfx {
             primitive: prim,
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FMT, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: msaa, ..Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_nature"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_nature"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: color_fmt, blend: Some(SOLID), write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None,
             cache: None,
         });
@@ -997,6 +1037,9 @@ impl Gfx {
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 uni(2, wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             ],
         });
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1038,16 +1081,18 @@ impl Gfx {
         });
         let blit_smp = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("blit smp"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let encode = if rs.target_format.is_srgb() { 0.0f32 } else { 1.0 };
-        let blit_cfg = device.create_buffer(&wgpu::BufferDescriptor { label: Some("blit cfg"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let blit_cfg = device.create_buffer(&wgpu::BufferDescriptor { label: Some("blit cfg"), size: 80, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let cam = CamTex::new(device, [2, 2]);
         log::info!("renderer ready: {:?}, msaa {msaa}, hdr {hdr}, target {:?}", rs.adapter.get_info().backend, rs.target_format);
-        Gfx { vbuf, ibuf, ranges: mb.ranges, bounds: mb.bounds, inst_buf, inst_cap, globals_buf, shadow_globals_buf, scene_bg, shadow_bg, shadow_view, p_opaque, p_mat, moon_tex, moon_bg, moon_ready: false, p_blend, p_add, p_fx, p_shadow, p_blit, p_bright, p_down, p_up, p_copy, bloom_bgl, hdr, color_fmt, encode, blit_bgl, blit_smp, blit_cfg, msaa, targets: None, skin_v, skin_i, skin_buf, skin_bg, p_skin, p_skin_shadow, nat_v, nat_i, nat_ranges: nature.ranges.clone(), nat_bounds: nature.bounds.clone(), nat_bg, p_nature, p_nature_shadow, p_grass, grass_ibuf, timer: GpuTimer::new(device, &rs.queue) }
+        Gfx { vbuf, ibuf, ranges: mb.ranges, bounds: mb.bounds, inst_buf, inst_cap, globals_buf, shadow_globals_buf, scene_bg, shadow_bg, shadow_view, p_opaque, p_mat, moon_tex, moon_bg, moon_ready: false, p_blend, p_add, p_fx, p_shadow, p_blit, p_bright, p_down, p_up, p_copy, bloom_bgl, hdr, color_fmt, encode, blit_bgl, blit_smp, blit_cfg, msaa, targets: None, skin_v, skin_i, skin_buf, skin_bg, p_skin, p_skin_shadow, nat_v, nat_i, nat_ranges: nature.ranges.clone(), nat_bounds: nature.bounds.clone(), nat_bg, p_nature, p_nature_shadow, p_grass, grass_ibuf, timer: GpuTimer::new(device, &rs.queue), cam, cam_stale: false }
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         let size = [size[0].max(1), size[1].max(1)];
-        if self.targets.as_ref().map_or(false, |t| t.size == size) {
+        if self.targets.as_ref().map_or(false, |t| t.size == size) && !self.cam_stale {
             return;
         }
+        self.cam_stale = false;
         if let Some(old) = self.targets.take() {
             for t in old.texs {
                 t.destroy();
@@ -1098,6 +1143,9 @@ impl Gfx {
                 wgpu::BindGroupEntry { binding: 2, resource: self.blit_cfg.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(bloom_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&prev) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.cam.views[0]) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.cam.views[1]) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.cam.views[2]) },
             ],
         });
         let texs = texs.into_inner();
@@ -1120,7 +1168,36 @@ impl Gfx {
         }
     }
 
+    /// AR: the newest camera picture into its textures.
+    fn upload_cam(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, img: &crate::ar::CamImage) {
+        if self.cam.id == img.id {
+            return;
+        }
+        if self.cam.size != [img.w, img.h] {
+            for t in &self.cam.texs {
+                t.destroy();
+            }
+            self.cam = CamTex::new(device, [img.w, img.h]);
+            self.cam_stale = true;
+        }
+        self.cam.id = img.id;
+        let (w, h) = (img.w as usize, img.h as usize);
+        let q = (w / 2) * (h / 2);
+        let planes = [(0, w, h), (w * h, w / 2, h / 2), (w * h + q, w / 2, h / 2)];
+        for (k, &(at, pw, ph)) in planes.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &self.cam.texs[k], mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &img.yuv[at..at + pw * ph],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pw as u32), rows_per_image: Some(ph as u32) },
+                wgpu::Extent3d { width: pw as u32, height: ph as u32, depth_or_array_layers: 1 },
+            );
+        }
+    }
+
     fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, size: [u32; 2], f: &FrameData) {
+        if let Some(bg) = &f.ar {
+            self.upload_cam(device, queue, &bg.img);
+        }
         self.ensure_targets(device, size);
         if let Some(tm) = self.timer.as_mut() {
             tm.begin(device);
@@ -1287,6 +1364,10 @@ impl Gfx {
         let lens = if f.bloom { f.lens } else { 0.0 };
         let aspect = size[0] as f32 / size[1].max(1) as f32;
         queue.write_buffer(&self.blit_cfg, 0, bytemuck::cast_slice(&[self.encode, if self.hdr { 1.0 } else { 0.0 }, if f.bloom { 0.05 * (1.0 + 1.6 * lens) } else { 0.0 }, lens, b, gl.grade[0], gl.grade[1], gl.grade[2], aspect, if f.wipe.is_some() { 1.0 } else { 0.0 }, f.wipe.map_or(0.0, |w| w.0), f.wipe.map_or(0.0, |w| w.1)]));
+        // AR: where the camera's picture is behind each pixel of the screen (row x's w: AR on)
+        let mut m = f.ar.as_ref().map_or([0.0; 8], |bg| bg.map);
+        m[3] = if f.ar.is_some() { 1.0 } else { 0.0 };
+        queue.write_buffer(&self.blit_cfg, 48, bytemuck::cast_slice(&m));
         let nskin = f.list.skinned.len().min(MAX_SKINS);
 
         for (k, sd) in f.list.skinned.iter().take(nskin).enumerate() {

@@ -45,3 +45,8 @@ def buildRust = tasks.register('buildRust', Exec) {
     commandLine 'sh', 'build-android.sh', "$buildDir/rustLibs"
 }
 preBuild.dependsOn buildRust
+
+dependencies {
+    // AR (src/ar.rs): tracking, the floor, the light
+    implementation 'com.google.ar:core:1.58.0'
+}
